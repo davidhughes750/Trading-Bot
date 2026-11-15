@@ -1,5 +1,5 @@
 // iPhone page for the trading bot (/m). Read-only: polls /api/mobile and renders five tabs.
-// Tab behaviour mirrors the Earlswood Road home dashboard (bottom tab bar, last tab remembered, #tab links).
+// Tab behaviour mirrors the home dashboard (bottom tab bar, last tab remembered, #tab links).
 // The charts are phone versions of the desktop dashboard's graphics: equity trajectory, trade journey,
 // risk gauge, health rings, allocation donut, R-multiple histogram, sparklines, score dials and heatmap.
 'use strict';
