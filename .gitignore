@@ -69,3 +69,5 @@ logs/*.jsonl
 logs/*.csv
 logs/backtest_cache/
 logs/*.md
+.claude/settings.local.json
+HANDOVER.md
