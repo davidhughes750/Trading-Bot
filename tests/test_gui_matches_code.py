@@ -29,6 +29,10 @@ BANNED = [
     "Analyzing 50 assets", "All (55)", "US (50)", "UK 3x ETPs (5)", "50 stocks analyzed", "Search 55 stocks",
     "Session Realized P&L", "Math Expectancy", "3 Slots Max", "Max 2.0% Risk", "Defensive Guard",
     "(+4.5x ATR)", "+3.5x ATR Momentum Exit", "/ 4`", "/4`",
+    # 26 Nov 2026 audit: cash is in the account currency; slots are not 3 US + 1 UK; the journal does not start at the
+    # beginning (the old "since start" counter mixed USD and GBP trades); trailing stops are not on every position
+    "Liquid Cash (USD)", "slot-pill-", "UK: Open", "since start: ${sm(p.realized_pnl)}", "} all time`",
+    ">All time<", "Dynamic trailing stops and profit runways",
 ]
 
 
@@ -98,3 +102,32 @@ def test_rules_list_the_enabled_swing_sleeves_and_capacity_counts_them():
     assert r["swing_sleeves"][0] == {"strategy": "swing_breakout", "label": "Breakout", "slots": 5}
     assert r["swing_position_pct"] == 4.5 and r["total_position_capacity"] == 10
     assert dashboard.build_rules(Config(execution_mode="paper"), [])["swing_sleeves"] == []
+
+
+def _gates():
+    return [
+        {"title": "Gate 1 • US Market Session", "status": "OPEN", "badge": "GREEN", "detail": ""},
+        {"title": "Gate 2 • Portfolio Capacity", "status": "x", "badge": "GREEN", "detail": ""},
+        {"title": "Gate 3 • Market Regime (QQQ)", "status": "BULLISH (Min 76)", "badge": "GREEN", "detail": "Awaiting QQQ regime check"},
+        {"title": "Gate 4 • Closest Candidate", "status": "LUNR_US_EQ ACTIONABLE (100.0)", "badge": "GREEN",
+         "detail": "#1 LUNR_US_EQ meets all sniper criteria!"},
+    ]
+
+
+def test_regime_and_candidate_gates_do_not_look_live_when_intraday_entries_are_off():
+    off = Config(execution_mode="paper", enable_intraday_entries=False)
+    g = dashboard.idle_intraday_gates(off, _gates(), "LUNR_US_EQ (100/100)")
+    assert g[0]["status"] == "OPEN" and g[1]["status"] == "x"  # gates 1 and 2 untouched
+    assert g[2]["status"] == "NOT USED" and "switched off" in g[2]["detail"]
+    assert g[3]["status"] == "INTRADAY ENTRIES OFF" and "LUNR_US_EQ (100/100)" in g[3]["detail"]
+    assert "sniper" not in g[3]["detail"] and "information only" in g[3]["detail"]
+    on = Config(execution_mode="paper", enable_intraday_entries=True)
+    assert dashboard.idle_intraday_gates(on, _gates(), "LUNR_US_EQ (100/100)") == _gates()
+
+
+def test_desktop_position_cards_give_sleeves_an_exit_rule_not_a_price_target():
+    js = PAGES["dashboard.js"]
+    body = js[js.index("function renderPositions"):js.index("<!-- Per-Stock Trade Journey Trajectory")]
+    # the Take-Profit metric and the trailing badge exist only on the non-sleeve branch
+    assert "p.sleeve\n                ? `<div class=\"pos-metric\"><span>Exit Rule</span>" in body
+    assert "const trailBadge = p.sleeve" in body and "const gaugeTop = p.sleeve" in body

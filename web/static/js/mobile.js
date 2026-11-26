@@ -249,7 +249,7 @@ function renderHome(s) {
       <div class="big">${slotsUsed}<small>of ${slotsMax}</small></div>
       <div class="sub ${tone(openPnl)}">${positions.length ? `${esc(money(openPnl))} open` : 'All cash'}</div>
       <div class="t-foot">${esc(positions.map((x) => cleanSym(x.symbol)).join(', ') || 'Waiting for a setup')}</div></div>`,
-    `<div class="tile" data-go="results"><div class="t-label">All time</div>
+    `<div class="tile" data-go="results"><div class="t-label">${j.first_trade_at ? `Since ${esc(fmtDay(j.first_trade_at))}` : 'Closed trades'}</div>
       <div class="big ${tone(j.net_pnl)}">${j.trades ? esc(money(j.net_pnl)) : '–'}</div>
       <div class="sub">${j.trades ? `${trades(j.trades)} · ${esc(rMult(j.avg_r))} avg` : 'No trades yet'}</div>
       <div class="t-foot">${j.profit_factor != null ? `Profit factor ${Number(j.profit_factor).toFixed(2)}` : ''}</div></div>`,

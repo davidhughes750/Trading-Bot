@@ -281,11 +281,44 @@ _ALLOC_SPACE_ENERGY = {"RKLB_US_EQ", "ASTS_US_EQ", "LUNR_US_EQ", "OKLO_US_EQ", "
 _ALLOC_COLORS = {
     "UK 3x ETPs": "#30d158",
     "Crypto & High Beta": "#ff9500",
-    "Quantum & Defense": "#af52de",
+    "Cyber, Quantum & Defense": "#af52de",
     "Space & Energy": "#ffcc00",
     "US Growth & Tech": "#0071e3",
     "Cash": "rgba(142,142,147,0.45)",
 }
+
+
+def idle_intraday_gates(cfg: Config, gates: List[Dict[str, Any]], top_pick: Optional[str]) -> List[Dict[str, Any]]:
+    """Gates 3 (regime) and 4 (closest candidate) only decide intraday entries.
+
+    With intraday entries switched off the regime is never checked and screener picks are never bought, so the
+    gates must say so instead of showing a stale default regime or calling a pick "actionable".
+    """
+    if cfg.enable_intraday_entries:
+        return gates
+    out = [dict(g) for g in gates]
+    for g in out:
+        title = str(g.get("title", ""))
+        if title.startswith("Gate 3"):
+            g.update(
+                status="NOT USED",
+                badge="AMBER",
+                detail=(
+                    f"Only the intraday strategy checks the {cfg.market_benchmark_symbol} regime, and it is switched off. "
+                    "The gap-rebound and swing sleeves follow their own rules."
+                ),
+            )
+        elif title.startswith("Gate 4"):
+            g.update(
+                status="INTRADAY ENTRIES OFF",
+                badge="AMBER",
+                detail=(
+                    (f"Top screener pick: {top_pick}. " if top_pick else "")
+                    + "Shown for information only: the intraday strategy is switched off, so nothing is bought from "
+                    "screener scores."
+                ),
+            )
+    return out
 
 
 def build_allocation(positions: List[Dict[str, Any]], free_cash: float) -> Dict[str, Any]:
@@ -299,7 +332,7 @@ def build_allocation(positions: List[Dict[str, Any]], free_cash: float) -> Dict[
         elif sym in _ALLOC_CRYPTO:
             name = "Crypto & High Beta"
         elif sym in _ALLOC_QUANTUM_DEFENSE:
-            name = "Quantum & Defense"
+            name = "Cyber, Quantum & Defense"
         elif sym in _ALLOC_SPACE_ENERGY:
             name = "Space & Energy"
         else:
@@ -1274,6 +1307,10 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
             "detail": gate4_detail,
         },
     ]
+    top_pick = (
+        f"{unheld_recs[0].get('symbol', '')} ({float(unheld_recs[0].get('score', 0.0)):.0f}/100)" if unheld_recs else None
+    )
+    gates = idle_intraday_gates(cfg, gates, top_pick)
 
     closed_trades_list: List[Dict[str, Any]] = [
         dict(t) for t in list(state_data.get("closed_trades") or [])[:25] if isinstance(t, dict)

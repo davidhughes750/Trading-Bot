@@ -867,6 +867,12 @@
       if (latestAIData) renderAIManager(latestAIData);
     }
 
+    // Latest US/UK session state from the bot (/api/status); trusted for 2 minutes, then the clocks fall back to plain hours
+    let latestSessions = { us: null, uk: null, at: 0 };
+    function sessionFresh(which) {
+      return !!latestSessions[which] && Date.now() - latestSessions.at < 120000;
+    }
+
     function updateGlobalMarketClocks() {
       const now = new Date();
 
@@ -888,7 +894,9 @@
       // NY: 09:30 - 16:00 ET Mon-Fri
       const nyDay = getDayOfWeek('America/New_York');
       const nyMins = getMinutesOfDay('America/New_York');
-      const nyOpen = (nyDay !== 'Sat' && nyDay !== 'Sun') && (nyMins >= 570 && nyMins < 960);
+      const nyOpen = sessionFresh('us')
+        ? !!latestSessions.us.is_open  // the bot's calendar knows holidays and half days
+        : (nyDay !== 'Sat' && nyDay !== 'Sun') && (nyMins >= 570 && nyMins < 960);
       const timeNyEl = document.getElementById('time-ny');
       const statusNyEl = document.getElementById('status-ny');
       const beaconNyEl = document.getElementById('beacon-ny');
@@ -902,7 +910,9 @@
       // London: 08:00 - 16:30 GMT Mon-Fri
       const lonDay = getDayOfWeek('Europe/London');
       const lonMins = getMinutesOfDay('Europe/London');
-      const lonOpen = (lonDay !== 'Sat' && lonDay !== 'Sun') && (lonMins >= 480 && lonMins < 990);
+      const lonOpen = sessionFresh('uk')
+        ? !!latestSessions.uk.is_open
+        : (lonDay !== 'Sat' && lonDay !== 'Sun') && (lonMins >= 480 && lonMins < 990);
       const timeLonEl = document.getElementById('time-lon');
       const statusLonEl = document.getElementById('status-lon');
       const beaconLonEl = document.getElementById('beacon-lon');
@@ -1766,9 +1776,12 @@
         const extBadge = p.tp_extensions > 0
           ? ` <span class="badge badge-strong-buy">TARGET EXTENDED x${p.tp_extensions}</span>`
           : '';
-        const trailBadge = (p.trailing_active
-          ? '<span class="badge badge-strong-buy">1R TRAILING ACTIVE</span>'
-          : '<span class="badge badge-watch">INITIAL STOP (+1.0R Anchor)</span>') + extBadge;
+        // Gap-rebound and swing positions have a fixed safety stop and a rule-based exit: no trailing, no price target
+        const trailBadge = p.sleeve
+          ? `<span class="badge badge-watch">${String(p.sleeve_label || 'Sleeve').toUpperCase()}</span>`
+          : (p.trailing_active
+            ? '<span class="badge badge-strong-buy">1R TRAILING ACTIVE</span>'
+            : '<span class="badge badge-watch">INITIAL STOP (+1.0R Anchor)</span>') + extBadge;
         const meta = STOCK_METADATA[p.symbol] || { name: 'US Equity', sector: 'Equities' };
         const clean = formatTickerDisplay(p.symbol);
         const ccy = getCurrencySymbol(p.symbol);
@@ -1777,7 +1790,9 @@
         const journeyChartHtml = renderPositionJourneyChart(p, idx, ccy);
 
         const minVal = Math.min(p.stop_loss, p.entry_price, p.current_price);
-        const maxVal = Math.max(p.take_profit, p.current_price, p.entry_price);
+        // For sleeve positions take_profit is only a placeholder; scale the gauge to entry + stop distance instead
+        const gaugeTop = p.sleeve ? p.entry_price + (p.entry_price - p.stop_loss) : p.take_profit;
+        const maxVal = Math.max(gaugeTop, p.current_price, p.entry_price);
         const span = (maxVal - minVal) || 1.0;
         const currPct = Math.min(98, Math.max(2, ((p.current_price - minVal) / span) * 100));
         const entryPct = Math.min(98, Math.max(2, ((p.entry_price - minVal) / span) * 100));
@@ -1817,7 +1832,9 @@
               <div class="pos-metric"><span>Current Mark</span><strong>${ccy}${p.current_price.toFixed(2)}</strong></div>
               <div class="pos-metric"><span>Position Value</span><strong>${ACCT_CCY}${p.notional.toFixed(2)}</strong></div>
               <div class="pos-metric"><span>Active Stop-Loss</span><strong class="pos-red">${ccy}${p.stop_loss.toFixed(2)}</strong></div>
-              <div class="pos-metric"><span>Take-Profit Target</span><strong class="pos-green">${ccy}${p.take_profit.toFixed(2)}</strong></div>
+              ${p.sleeve
+                ? `<div class="pos-metric"><span>Exit Rule</span><strong>${p.exit_note || 'Rule-based exit'}</strong></div>`
+                : `<div class="pos-metric"><span>Take-Profit Target</span><strong class="pos-green">${ccy}${p.take_profit.toFixed(2)}</strong></div>`}
             </div>
 
             <!-- Per-Stock Trade Journey Trajectory (Buy -> Current) -->
@@ -2742,7 +2759,8 @@
         setText('lt-wr-val', `${Number(j.win_rate_pct).toFixed(0)}% · ${pf}`, j.profit_factor !== null && j.profit_factor >= 1 ? 'pos-green' : 'pos-red');
         const badge = document.getElementById('lt-net-badge');
         if (badge) {
-          badge.textContent = `${fmtMoney(j.net_pnl)} all time`;
+          const since = j.first_trade_at ? new Date(j.first_trade_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null;
+          badge.textContent = since ? `${fmtMoney(j.net_pnl)} since ${since}` : fmtMoney(j.net_pnl);
           badge.className = `badge ${j.net_pnl >= 0 ? 'badge-strong-buy' : 'badge-avoid'}`;
         }
         const pill = document.getElementById('lt-span-pill');
@@ -2975,10 +2993,10 @@
       const categories = {
         'UK 3x Leveraged ETP': { val: 0, color: '#30d158', count: 0, items: [] },
         'Crypto & High Beta': { val: 0, color: '#ff9500', count: 0, items: [] },
-        'Quantum & Defense': { val: 0, color: '#af52de', count: 0, items: [] },
+        'Cyber, Quantum & Defense': { val: 0, color: '#af52de', count: 0, items: [] },
         'Space & Energy': { val: 0, color: '#ffcc00', count: 0, items: [] },
         'US Growth & Tech': { val: 0, color: '#0071e3', count: 0, items: [] },
-        'Liquid Cash (USD)': { val: freeCash, color: 'rgba(142,142,147,0.35)', count: 0, items: [] }
+        'Cash': { val: freeCash, color: 'rgba(142,142,147,0.35)', count: 0, items: [] }
       };
 
       const cryptoTickers = ['COIN_US_EQ', 'MSTR_US_EQ', 'MARA_US_EQ', 'RIOT_US_EQ', 'CLSK_US_EQ', 'HOOD_US_EQ'];
@@ -2999,9 +3017,9 @@
           categories['Crypto & High Beta'].count++;
           categories['Crypto & High Beta'].items.push(ticker);
         } else if (quantumDefense.includes(sym)) {
-          categories['Quantum & Defense'].val += notional;
-          categories['Quantum & Defense'].count++;
-          categories['Quantum & Defense'].items.push(ticker);
+          categories['Cyber, Quantum & Defense'].val += notional;
+          categories['Cyber, Quantum & Defense'].count++;
+          categories['Cyber, Quantum & Defense'].items.push(ticker);
         } else if (spaceEnergy.includes(sym)) {
           categories['Space & Energy'].val += notional;
           categories['Space & Energy'].count++;
@@ -3020,7 +3038,7 @@
       if (nicheBadge) {
         let clusteredNiche = null;
         for (const [catName, catData] of Object.entries(categories)) {
-          if (catName !== 'Liquid Cash (USD)' && catName !== 'UK 3x Leveraged ETP' && catData.count >= 2) {
+          if (catName !== 'Cash' && catName !== 'UK 3x Leveraged ETP' && catData.count >= 2) {
             clusteredNiche = `${catData.count} in ${catName}`;
             break;
           }
@@ -3152,7 +3170,9 @@
       const regimeText = document.getElementById('atmo-regime-text');
       if (regimeText) {
         const m = String(gate3.status || '').match(/^(\w+) \(Min (\d+)\)/);
-        regimeText.textContent = m ? `${m[1].charAt(0)}${m[1].slice(1).toLowerCase()} market \u2022 min score ${m[2]}` : 'Reading market regime...';
+        regimeText.textContent = gate3.status === 'NOT USED'
+          ? 'Not used (intraday entries off)'
+          : (m ? `${m[1].charAt(0)}${m[1].slice(1).toLowerCase()} market \u2022 min score ${m[2]}` : 'Reading market regime...');
       }
       if (regimeDot) {
         const cls = { GREEN: 'beacon-open', AMBER: 'beacon-amber', RED: 'beacon-red' }[gate3.badge] || 'beacon-slate';
@@ -3263,11 +3283,17 @@
       if (!ai) return;
       badgeEl.textContent = ai.engine || 'AI Engine';
 
+      const aiIdleNote = RULES.intraday_entries_enabled === false
+        ? '<div style="margin-top:6px;color:var(--text-secondary);">Entry vetting and slot rotation are idle: they only run for the intraday strategy, which is switched off. The AI still writes a short review of each losing trade.</div>'
+        : '';
       if (ai.last_scan_status) {
         const scanTs = ai.last_scan_timestamp ? formatDecisionTimestamp(ai.last_scan_timestamp) : null;
         const tsPrefix = scanTs ? `<strong>Latest 15m Scan (${scanTs.fullText} • ${scanTs.agoText}):</strong> ` : '<strong>Latest 15m Scan:</strong> ';
         bannerEl.style.display = 'block';
-        bannerEl.innerHTML = `${tsPrefix}${ai.last_scan_status}`;
+        bannerEl.innerHTML = `${tsPrefix}${ai.last_scan_status}${aiIdleNote}`;
+      } else if (aiIdleNote) {
+        bannerEl.style.display = 'block';
+        bannerEl.innerHTML = aiIdleNote;
       } else {
         bannerEl.style.display = 'none';
       }
@@ -3750,7 +3776,11 @@
         document.getElementById('kpi-invested').textContent = `Invested in Positions: ${ACCT_CCY}${p.invested_value.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}`;
         document.getElementById('kpi-positions').textContent = `${p.open_positions_count} / ${p.max_open_positions}`;
         const sm = (v) => `${v < 0 ? '-' : ''}${ACCT_CCY}${Math.abs(Number(v)).toFixed(2)}`;
-        document.getElementById('kpi-realized').textContent = `Realized today: ${sm(p.realized_pnl_today ?? 0)} \u2022 since start: ${sm(p.realized_pnl)}`;
+        const lj = (data.long_term && data.long_term.journal) || {};
+        const since = lj.first_trade_at ? new Date(lj.first_trade_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : null;
+        document.getElementById('kpi-realized').textContent = since
+          ? `Realized today: ${sm(p.realized_pnl_today ?? 0)} \u2022 since ${since}: ${sm(lj.net_pnl ?? 0)}`
+          : `Realized today: ${sm(p.realized_pnl_today ?? 0)}`;
         document.getElementById('kpi-dd').textContent = `${p.drawdown_24h_pct.toFixed(2)}%`;
         document.getElementById('kpi-dd-limit').textContent = p.circuit_breaker_tripped
           ? 'CIRCUIT BREAKER TRIPPED — TRADING HALTED'
@@ -3770,6 +3800,7 @@
           else ddCircle.style.stroke = 'var(--green)';
         }
 
+        latestSessions = { us: data.market_session || null, uk: data.uk_market_session || null, at: Date.now() };
         if (data.market_session) {
           const ms = data.market_session;
           marketIsOpen = !!ms.is_open;
@@ -3804,33 +3835,16 @@
           investBar.style.width = `${investFrac.toFixed(1)}%`;
         }
 
-        // Update KPI 3 Position Capacity Segmented Pills (3 US Equity Slots + 1 Dedicated UK ETP Slot)
+        // KPI 3: one pill per held position, then one per free slot (capacity comes from the config's slot pools)
         const posList = data.positions || [];
-        const usPosList = posList.filter(pos => !(pos.symbol || '').endsWith('_UK_EQ'));
-        const ukPosList = posList.filter(pos => (pos.symbol || '').endsWith('_UK_EQ'));
-        for (let i = 1; i <= 3; i++) {
-          const pill = document.getElementById(`slot-pill-${i}`);
-          if (pill) {
-            if (i <= usPosList.length) {
-              const ticker = formatTickerDisplay(usPosList[i-1].symbol);
-              pill.className = 'slot-pill filled';
-              pill.textContent = `🇺🇸 ${ticker}`;
-            } else {
-              pill.className = 'slot-pill empty';
-              pill.textContent = `🇺🇸 ${i}: Open`;
-            }
-          }
-        }
-        const ukPill = document.getElementById('slot-pill-4');
-        if (ukPill) {
-          if (ukPosList.length > 0) {
-            const ukTicker = formatTickerDisplay(ukPosList[0].symbol);
-            ukPill.className = 'slot-pill filled';
-            ukPill.textContent = `🇬🇧 ${ukTicker}`;
-          } else {
-            ukPill.className = 'slot-pill empty';
-            ukPill.textContent = '🇬🇧 UK: Open';
-          }
+        const pillsEl = document.getElementById('slot-pills');
+        if (pillsEl) {
+          const cap = (data.portfolio && data.portfolio.max_open_positions) || RULES.total_position_capacity || posList.length;
+          const flag = (sym) => (String(sym || '').endsWith('_UK_EQ') ? '🇬🇧' : '🇺🇸');
+          const held = posList.map(pos => `<div class="slot-pill filled">${flag(pos.symbol)} ${formatTickerDisplay(pos.symbol)}</div>`);
+          const free = Math.max(0, cap - posList.length);
+          const empty = free > 0 ? [`<div class="slot-pill empty">${free} free</div>`] : [];
+          pillsEl.innerHTML = held.concat(empty).join('');
         }
 
         // Update Gate 2 Battery Segments
