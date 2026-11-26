@@ -84,12 +84,17 @@ class Harness:
         self.recs: List[StockRecommendation] = []
         self.fetch_calls: List[str] = []
         self.quote_calls: List[str] = []
+        self.quote_age_sec: Dict[str, float] = {}  # symbol -> how old the last trade in its quote is
         self.bar_ts = pd.Timestamp("2026-11-03 15:15", tz="UTC")
 
         def fake_quote(symbol: str) -> OrderBookSnapshot:
             self.quote_calls.append(symbol)
             bid, ask = self.quotes[symbol]
-            return OrderBookSnapshot(symbol=symbol, bid=bid, ask=ask, last=(bid + ask) / 2)
+            now = datetime.now(UTC)
+            traded = now - timedelta(seconds=self.quote_age_sec[symbol]) if symbol in self.quote_age_sec else None
+            return OrderBookSnapshot(
+                symbol=symbol, bid=bid, ask=ask, last=(bid + ask) / 2, timestamp=now, quote_time=traded
+            )
 
         def fake_history(symbol: str, limit: Optional[int] = None) -> pd.DataFrame:
             self.fetch_calls.append(symbol)
@@ -149,6 +154,34 @@ def test_cycle_opens_a_position_for_an_actionable_pick_and_sizes_it_in_gbp(make_
     assert pos.entry_context["score"] == 90.0  # the journal can later explain why it was bought
     assert h.bot.order_executor.paper_quote_balance < 10_000  # cash was spent
     assert (h.tmp / "logs" / "scan_log.jsonl").exists()  # every scored candidate is recorded
+
+
+def test_no_entry_on_a_delayed_quote(make_harness):
+    # Yahoo's UK quotes run 15-20 minutes late: acting on them means trading on old prices
+    h = make_harness()
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.00)
+    h.recs = [make_rec("NVDA_US_EQ")]
+    h.quote_age_sec["NVDA_US_EQ"] = 15 * 60
+    h.cycle()
+    assert h.positions == {}
+
+
+def test_entry_allowed_on_a_fresh_quote(make_harness):
+    h = make_harness()
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.00)
+    h.recs = [make_rec("NVDA_US_EQ")]
+    h.quote_age_sec["NVDA_US_EQ"] = 20
+    h.cycle()
+    assert list(h.positions) == ["NVDA_US_EQ"]
+
+
+def test_quote_age_limit_can_be_switched_off(make_harness):
+    h = make_harness(max_quote_age_sec=0)
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.00)
+    h.recs = [make_rec("NVDA_US_EQ")]
+    h.quote_age_sec["NVDA_US_EQ"] = 15 * 60
+    h.cycle()
+    assert list(h.positions) == ["NVDA_US_EQ"]
 
 
 def test_no_entry_when_score_is_below_the_threshold_or_pick_not_actionable(make_harness):
@@ -471,3 +504,408 @@ def test_a_full_us_session_scans_every_candle_exactly_once_with_few_requests(mak
     print(f"\nsession replay: {len(h.fetch_calls)} history requests for 26 candles, worst scan delay {worst_delay:.0f}s")
     # Polling every 15 s for 6.75 hours used to mean ~1,600 history requests; now it is a few per candle
     assert len(h.fetch_calls) < 200, f"{len(h.fetch_calls)} history requests"
+
+
+# ----------------------------------------------------------------------------- gap-rebound sleeve
+def _daily(last_day: str, gap: float = 0.0, spy_gap: float = 0.0, periods: int = 60) -> pd.DataFrame:
+    """Flat daily history ending on `last_day`, whose open gaps by `gap` from the previous close (and closes 3% up)."""
+    idx = pd.bdate_range(end=last_day, periods=periods)
+    close = pd.Series(100.0, index=idx)
+    open_ = close.copy()
+    open_.iloc[-1] = 100.0 * (1.0 + gap)
+    close.iloc[-1] = open_.iloc[-1] * 1.03
+    return pd.DataFrame({"open": open_, "close": close})
+
+
+class GapHarness:
+    """The orchestrator Harness with the gap-rebound sleeve on and synthetic daily history."""
+
+    def __init__(self, make_harness, now=MID_SESSION, gap=-0.20, spy_gap=0.0, last_day="2026-11-02", **cfg):
+        self.h = make_harness(now, enable_gap_rebound=True, **cfg)
+        self.loads = 0
+        self.frames = {
+            "NVDA_US_EQ": _daily(last_day, gap=gap),
+            "AAPL_US_EQ": _daily(last_day, gap=0.0),
+            "SPY_US_EQ": _daily(last_day, gap=spy_gap),
+        }
+        self.h.quotes["NVDA_US_EQ"] = (79.95, 80.00)
+        self.h.bot.screener.get_scan_universe = lambda: ["NVDA_US_EQ", "AAPL_US_EQ"]
+
+        def load(symbols):
+            self.loads += 1
+            return self.frames
+
+        self.h.bot._load_gap_daily = load
+
+
+def test_gap_rebound_buys_the_stock_that_gapped_down_yesterday_and_tags_it(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    assert list(g.h.positions) == ["NVDA_US_EQ"]  # AAPL did not gap
+    pos = g.h.positions["NVDA_US_EQ"]
+    ctx = pos.entry_context
+    assert ctx["strategy"] == "gap_rebound" and ctx["gap_pct"] == pytest.approx(-20.0, abs=0.1)
+    assert ctx["exit_after"] == "2026-11-09"  # the 5th trading day after Monday 2 Nov
+    assert pos.quantity * pos.entry_price * 0.8 == pytest.approx(0.15 * 10_000, rel=0.02)  # 15% of equity, in GBP
+    assert pos.stop_loss == pytest.approx(pos.entry_price * 0.90, rel=0.001)  # the hard stop
+
+
+def test_gap_rebound_is_off_by_default_and_waits_for_the_opening_bell(make_harness):
+    h = make_harness()  # default config: sleeve disabled
+    h.quotes["NVDA_US_EQ"] = (79.95, 80.0)
+    h.bot.screener.get_scan_universe = lambda: ["NVDA_US_EQ"]
+    h.bot._load_gap_daily = lambda s: {"NVDA_US_EQ": _daily("2026-11-02", -0.2), "SPY_US_EQ": _daily("2026-11-02")}
+    h.cycle()
+    assert h.positions == {}
+
+
+def test_gap_rebound_waits_for_the_opening_bell_guard_to_end(make_harness):
+    g = GapHarness(make_harness, now=OPENING_BELL)
+    g.h.cycle()
+    assert g.h.positions == {} and g.loads == 0  # no entry, and no scan either
+
+
+def test_gap_rebound_ignores_stale_gaps_market_wide_selloffs_and_scans_once_a_day(make_harness):
+    stale = GapHarness(make_harness, last_day="2026-10-30")  # newest daily bar is the Friday before: too old to trade
+    stale.h.cycle()
+    assert stale.h.positions == {}
+
+
+def test_gap_rebound_skips_a_market_wide_selloff(make_harness):
+    g = GapHarness(make_harness, spy_gap=-0.05)
+    g.h.cycle()
+    assert g.h.positions == {}
+
+
+def test_gap_rebound_scans_once_per_session_and_caps_positions(make_harness):
+    g = GapHarness(make_harness, gap_rebound_max_positions=1)
+    g.frames["AAPL_US_EQ"] = _daily("2026-11-02", gap=-0.15)  # a second candidate
+    g.h.quotes["AAPL_US_EQ"] = (79.95, 80.0)
+    g.h.cycle()
+    assert list(g.h.positions) == ["NVDA_US_EQ"]  # the deeper gap first, then the cap stops it
+    g.h.cycle()
+    assert g.loads == 1  # not rescanned in the same session
+
+
+def test_gap_position_is_not_flattened_trailed_or_stopped_by_the_intraday_rules(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    entry = g.h.positions["NVDA_US_EQ"].entry_price
+    g.h.now = US_PRE_CLOSE  # an intraday position below +1R would be sold here
+    g.h.quotes["NVDA_US_EQ"] = (entry - 0.55, entry - 0.50)
+    g.h.cycle()
+    assert "NVDA_US_EQ" in g.h.positions
+    g.h.quotes["NVDA_US_EQ"] = (entry * 1.2, entry * 1.2 + 0.05)  # far above any intraday take-profit
+    g.h.cycle()
+    pos = g.h.positions["NVDA_US_EQ"]
+    assert pos.stop_loss == pytest.approx(entry * 0.90, rel=0.001) and not pos.trailing_active
+
+
+def test_gap_position_exits_on_the_hard_stop(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    entry = g.h.positions["NVDA_US_EQ"].entry_price
+    g.h.quotes["NVDA_US_EQ"] = (entry * 0.85, entry * 0.85 + 0.05)
+    g.h.cycle()
+    assert g.h.positions == {}
+    rows = g.h.journal()
+    assert "hard stop" in rows[-1]["reason"] and rows[-1]["entry_context"]["strategy"] == "gap_rebound"
+
+
+def test_gap_position_is_held_until_the_close_of_its_exit_day(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    entry = g.h.positions["NVDA_US_EQ"].entry_price
+    g.h.quotes["NVDA_US_EQ"] = (entry - 0.05, entry)
+    g.h.now = datetime(2026, 11, 6, 20, 52, tzinfo=UTC)  # the day before the exit day, near the close
+    g.h.cycle()
+    assert "NVDA_US_EQ" in g.h.positions
+    g.h.now = datetime(2026, 11, 9, 15, 30, tzinfo=UTC)  # exit day, mid-session: not yet
+    g.h.cycle()
+    assert "NVDA_US_EQ" in g.h.positions
+    g.h.now = datetime(2026, 11, 9, 20, 52, tzinfo=UTC)  # exit day, last minutes
+    g.h.cycle()
+    assert g.h.positions == {}
+    assert "5-day hold complete" in g.h.journal()[-1]["reason"]
+
+
+def test_gap_position_ignores_a_bearish_intraday_exit_signal(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    entry = g.h.positions["NVDA_US_EQ"].entry_price
+    rec = make_rec("NVDA_US_EQ", actionable=False, price=entry)
+    g.h.recs = [replace(rec, signal=replace(rec.signal, action=SignalAction.SELL, is_exit=True, reason="EMA crossed down"))]
+    g.h.bar_ts = pd.Timestamp("2026-11-03 15:30", tz="UTC")  # a new candle, so the screener result is acted on
+    g.h.now = datetime(2026, 11, 3, 15, 50, tzinfo=UTC)
+    g.h.cycle()
+    assert "NVDA_US_EQ" in g.h.positions  # an intraday position would have been sold on this signal
+
+
+def test_gap_positions_do_not_use_the_intraday_slots(make_harness):
+    # two intraday slots in total; the two gap positions must not eat into them
+    g = GapHarness(make_harness, max_open_positions=2, max_us_positions=2, gap_rebound_max_positions=2)
+    g.frames["AAPL_US_EQ"] = _daily("2026-11-02", gap=-0.15)
+    g.h.quotes["AAPL_US_EQ"] = (79.95, 80.0)
+    for sym in ("MSFT_US_EQ", "AMD_US_EQ"):
+        g.h.quotes[sym] = (199.95, 200.0)
+    g.h.recs = [make_rec("MSFT_US_EQ"), make_rec("AMD_US_EQ", score=88.0)]
+    g.h.cycle()
+    assert set(g.h.positions) == {"NVDA_US_EQ", "AAPL_US_EQ", "MSFT_US_EQ", "AMD_US_EQ"}
+    assert sum(1 for p in g.h.positions.values() if p.entry_context.get("strategy") == "gap_rebound") == 2
+
+
+def test_full_intraday_slots_do_not_block_a_gap_entry(make_harness):
+    g = GapHarness(make_harness, max_open_positions=2, max_us_positions=2)
+    g.h.open_position("MSFT_US_EQ")
+    g.h.open_position("AMD_US_EQ")
+    g.h.cycle()
+    assert "NVDA_US_EQ" in g.h.positions and len(g.h.positions) == 3
+
+
+def _skipped(h):
+    path = h.tmp / "logs" / "skipped_picks.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_picks_that_are_not_traded_are_logged_with_the_reason(make_harness):
+    h = make_harness(max_open_positions=1, max_us_positions=1)
+    h.open_position("AAPL_US_EQ")  # the only slot is taken
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.0)
+    h.recs = [make_rec("NVDA_US_EQ", score=90.0), make_rec("MSFT_US_EQ", score=40.0)]
+    h.cycle()
+    rows = _skipped(h)
+    by_symbol = {r["symbol"]: r for r in rows}
+    assert by_symbol["NVDA_US_EQ"]["reason"] == "no_slot"
+    assert by_symbol["MSFT_US_EQ"]["reason"] == "regime_score" and "40 <" in by_symbol["MSFT_US_EQ"]["detail"]
+    nv = by_symbol["NVDA_US_EQ"]
+    assert nv["price"] == pytest.approx(200.0) and nv["stop_loss"] < nv["price"] < nv["take_profit"]  # replayable
+
+
+def test_a_traded_pick_is_not_logged_as_skipped(make_harness):
+    h = make_harness()
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.0)
+    h.recs = [make_rec("NVDA_US_EQ")]
+    h.cycle()
+    assert "NVDA_US_EQ" in h.positions and _skipped(h) == []
+
+
+def test_a_restart_keeps_gap_positions_and_their_tags(make_harness):
+    g = GapHarness(make_harness)
+    g.h.cycle()
+    before = g.h.positions["NVDA_US_EQ"]
+    restarted = TradingBot(g.h.cfg)  # same state file, as after a service restart
+    after = restarted.order_executor.positions.get("NVDA_US_EQ")
+    assert after is not None
+    assert after.entry_context["strategy"] == "gap_rebound" and after.entry_context["exit_after"] == "2026-11-09"
+    assert after.stop_loss == pytest.approx(before.stop_loss) and after.quantity == pytest.approx(before.quantity)
+
+
+# ----------------------------------------------------------------------------- intraday entries switch
+def test_intraday_entries_off_buys_nothing_on_a_strong_pick(make_harness):
+    h = make_harness(enable_intraday_entries=False)
+    h.quotes["NVDA_US_EQ"] = (199.95, 200.00)
+    h.recs = [make_rec("NVDA_US_EQ")]
+    h.cycle()
+    assert h.positions == {}
+
+
+def test_intraday_entries_off_still_closes_an_open_position_at_its_stop(make_harness):
+    h = make_harness(enable_intraday_entries=False)
+    h.open_position("NVDA_US_EQ")
+    asyncio.run(h.bot._manage_positions_intrabar({"NVDA_US_EQ": OrderBookSnapshot("NVDA_US_EQ", 150.0, 150.05, 150.0)}))
+    assert "NVDA_US_EQ" not in h.positions
+
+
+def test_intraday_entries_off_leaves_the_gap_sleeve_buying(make_harness):
+    g = GapHarness(make_harness, enable_intraday_entries=False)
+    g.h.recs = [make_rec("AAPL_US_EQ")]
+    g.h.quotes["AAPL_US_EQ"] = (199.95, 200.00)
+    g.h.cycle()
+    assert list(g.h.positions) == ["NVDA_US_EQ"]  # the gap trade, not the screener pick
+    assert g.h.positions["NVDA_US_EQ"].entry_context["strategy"] == "gap_rebound"
+
+
+# ----------------------------------------------------------------------------- swing sleeves
+def _swing_daily(closes: List[float], last_day: str = "2026-11-02") -> pd.DataFrame:
+    idx = pd.bdate_range(end=last_day, periods=len(closes))
+    c = pd.Series(closes, index=idx, dtype=float)
+    return pd.DataFrame({"open": c, "close": c})
+
+
+def _flat(n: int = 300, last_day: str = "2026-11-02") -> pd.DataFrame:
+    return _swing_daily([100.0] * n, last_day)
+
+
+def _rising(n: int = 300, end: float = 150.0, last_day: str = "2026-11-02") -> pd.DataFrame:
+    """A steady climb: at a 100-day high, above its 200-day average, with a strong 12-month return."""
+    return _swing_daily([100.0 + (end - 100.0) * i / (n - 1) for i in range(n)], last_day)
+
+
+class SwingHarness:
+    """The orchestrator Harness with swing sleeves on and synthetic daily history (NVDA rising, AAPL and MSFT flat)."""
+
+    def __init__(self, make_harness, now=MID_SESSION, sleeves=("breakout",), **cfg):
+        flags = {f"enable_swing_{name}": True for name in sleeves}
+        self.h = make_harness(now, **flags, **cfg)
+        self.loads = 0
+        self.frames = {"NVDA_US_EQ": _rising(), "AAPL_US_EQ": _flat(), "MSFT_US_EQ": _flat()}
+        self.h.quotes["NVDA_US_EQ"] = (149.95, 150.00)
+        self.h.quotes["AAPL_US_EQ"] = (99.95, 100.00)
+        self.h.bot.screener.get_scan_universe = lambda: list(self.frames)
+
+        def load(symbols):
+            self.loads += 1
+            return self.frames
+
+        self.h.bot._load_swing_daily = load
+
+    def next_day(self, frames: Dict[str, pd.DataFrame]) -> None:
+        """Move to Wednesday 4 Nov with new daily history ending Tuesday 3 Nov."""
+        self.h.now = MID_SESSION + timedelta(days=1)
+        self.frames.clear()
+        self.frames.update(frames)
+        self.frames.setdefault("MSFT_US_EQ", _flat(last_day=str(next(iter(frames.values())).index[-1].date())))
+
+
+def test_swing_sleeves_are_off_by_default(make_harness):
+    s = SwingHarness(make_harness, sleeves=())
+    s.h.cycle()
+    assert s.h.positions == {} and s.loads == 0
+    assert Config(execution_mode="paper").enabled_swing_sleeves == []
+
+
+def test_swing_breakout_buys_the_new_high_sizes_it_and_tags_it(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    assert list(s.h.positions) == ["NVDA_US_EQ"]  # AAPL is flat: no new high above its average
+    pos = s.h.positions["NVDA_US_EQ"]
+    assert pos.entry_context["strategy"] == "swing_breakout" and pos.entry_context["entry_date"] == "2026-11-03"
+    assert "100-day closing high" in pos.entry_context["signal"]
+    assert pos.quantity * pos.entry_price * 0.8 == pytest.approx(0.045 * 10_000, rel=0.02)  # 4.5% of equity in pounds
+    assert pos.stop_loss == pytest.approx(pos.entry_price * 0.5, rel=0.001)  # the wide safety stop only
+    s.h.cycle()
+    assert s.loads == 1  # decided once per session
+
+
+def test_swing_waits_for_the_opening_bell_guard_to_end(make_harness):
+    bell = SwingHarness(make_harness, now=OPENING_BELL)
+    bell.h.cycle()
+    assert bell.h.positions == {} and bell.loads == 0
+
+
+def test_swing_waits_for_yesterdays_close_to_be_published(make_harness):
+    stale = SwingHarness(make_harness)
+    stale.frames["NVDA_US_EQ"] = _rising(last_day="2026-10-30")  # Monday's bar is missing
+    stale.frames["AAPL_US_EQ"] = stale.frames["MSFT_US_EQ"] = _flat(last_day="2026-10-30")
+    stale.h.cycle()
+    assert stale.h.positions == {}
+    stale.frames.update({"NVDA_US_EQ": _rising(), "AAPL_US_EQ": _flat(), "MSFT_US_EQ": _flat()})
+    stale.h.cycle()  # the data arrives: the same session still trades
+    assert list(stale.h.positions) == ["NVDA_US_EQ"]
+
+
+def test_swing_position_is_left_alone_by_the_intraday_rules_and_its_slots(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    entry = s.h.positions["NVDA_US_EQ"].entry_price
+    assert s.h.bot._intraday_symbols() == []  # it does not use an intraday slot
+    s.h.now = US_PRE_CLOSE  # an intraday position below +1R would be sold here
+    s.h.quotes["NVDA_US_EQ"] = (entry - 0.55, entry - 0.50)
+    s.h.cycle()
+    assert "NVDA_US_EQ" in s.h.positions
+    s.h.quotes["NVDA_US_EQ"] = (entry * 1.9, entry * 1.9 + 0.05)  # far above any take-profit
+    s.h.recs = [replace(make_rec("NVDA_US_EQ"), signal=replace(make_rec("NVDA_US_EQ").signal, action=SignalAction.SELL))]
+    s.h.bar_ts += pd.Timedelta(minutes=15)
+    s.h.cycle()
+    pos = s.h.positions["NVDA_US_EQ"]
+    assert pos.stop_loss == pytest.approx(entry * 0.5, rel=0.001) and not pos.trailing_active
+
+
+def test_swing_breakout_sells_after_a_close_at_a_20_day_low(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    crashed = _rising(last_day="2026-11-03")
+    crashed.iloc[-1] = 120.0  # Tuesday's close: the lowest in 20 sessions
+    s.next_day({"NVDA_US_EQ": crashed, "AAPL_US_EQ": _flat(last_day="2026-11-03")})
+    s.h.quotes["NVDA_US_EQ"] = (119.95, 120.00)
+    s.h.cycle()
+    assert s.h.positions == {}
+    last = s.h.journal()[-1]
+    assert last["symbol"] == "NVDA_US_EQ" and "20-day low" in last["reason"]
+    assert last["entry_context"]["strategy"] == "swing_breakout"  # results can be split by sleeve
+
+
+def test_swing_sell_that_fails_is_remembered_and_retried(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    crashed = _rising(last_day="2026-11-03")
+    crashed.iloc[-1] = 120.0
+    s.next_day({"NVDA_US_EQ": crashed, "AAPL_US_EQ": _flat(last_day="2026-11-03")})
+    real_exit = s.h.bot.order_executor.execute_exit
+    s.h.bot.order_executor.execute_exit = lambda pos, ob, reason: None  # the broker rejects the order
+    s.h.cycle()
+    assert "20-day low" in s.h.positions["NVDA_US_EQ"].entry_context["exit_pending"]
+    s.h.bot.order_executor.execute_exit = real_exit
+    s.h.cycle()
+    assert "NVDA_US_EQ" in s.h.positions  # not hammered every poll
+    restarted = TradingBot(s.h.cfg)  # the pending sell survives a restart
+    assert "exit_pending" in restarted.order_executor.positions["NVDA_US_EQ"].entry_context
+    s.h.bot._swing_exit_tried_at.clear()  # five minutes later
+    s.h.cycle()
+    assert s.h.positions == {}
+
+
+def test_swing_safety_stop_sells_at_any_time(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    entry = s.h.positions["NVDA_US_EQ"].entry_price
+    s.h.quotes["NVDA_US_EQ"] = (entry * 0.6, entry * 0.6 + 0.05)
+    s.h.cycle()
+    assert "NVDA_US_EQ" in s.h.positions  # down 40%: above the 50% stop
+    s.h.quotes["NVDA_US_EQ"] = (entry * 0.49, entry * 0.49 + 0.05)
+    s.h.cycle()
+    assert s.h.positions == {} and "safety stop" in s.h.journal()[-1]["reason"]
+
+
+def test_swing_respects_its_slots_and_takes_the_strongest_first(make_harness):
+    s = SwingHarness(make_harness, swing_slots=1)
+    s.frames["AAPL_US_EQ"] = _rising(end=200.0)  # also at a high, with the bigger 20-day return
+    s.h.quotes["AAPL_US_EQ"] = (199.95, 200.00)
+    s.h.cycle()
+    assert list(s.h.positions) == ["AAPL_US_EQ"]
+
+
+def test_swing_skips_a_stock_another_strategy_holds_and_sleeves_keep_separate_slots(make_harness):
+    s = SwingHarness(make_harness, sleeves=("breakout", "momentum"), swing_slots=1)
+    s.h.cycle()
+    # Momentum runs first and takes NVDA (the only stock above its average); breakout wants it too and must skip it
+    assert list(s.h.positions) == ["NVDA_US_EQ"]
+    assert s.h.positions["NVDA_US_EQ"].entry_context["strategy"] == "swing_momentum"
+    assert s.h.cfg.total_position_capacity == 4 + 2  # 4 intraday + 1 slot for each of the two sleeves
+
+
+def test_swing_momentum_sells_what_left_the_top_list(make_harness):
+    s = SwingHarness(make_harness, sleeves=("momentum",), swing_slots=1)
+    s.h.cycle()
+    assert list(s.h.positions) == ["NVDA_US_EQ"]
+    # The following Monday AAPL has the better 12-month return as of Friday's close
+    s.h.now = datetime(2026, 11, 9, 15, 30, tzinfo=UTC)
+    s.frames.update({
+        "NVDA_US_EQ": _rising(last_day="2026-11-06"), "AAPL_US_EQ": _rising(end=300.0, last_day="2026-11-06"),
+        "MSFT_US_EQ": _flat(last_day="2026-11-06"),
+    })
+    s.h.quotes["AAPL_US_EQ"] = (299.95, 300.00)
+    s.h.cycle()
+    assert list(s.h.positions) == ["AAPL_US_EQ"]
+    assert "no longer in the top 1" in s.h.journal()[-1]["reason"]
+
+
+def test_swing_dip_buy_records_its_ten_day_limit(make_harness):
+    s = SwingHarness(make_harness, sleeves=("dip",))
+    dip = _rising()
+    dip.iloc[-3:] = [[148.0, 148.0], [146.0, 146.0], [144.0, 144.0]]  # three down days, still above the 200-day average
+    s.frames["NVDA_US_EQ"] = dip
+    s.h.quotes["NVDA_US_EQ"] = (143.95, 144.00)
+    s.h.cycle()
+    ctx = s.h.positions["NVDA_US_EQ"].entry_context
+    assert ctx["strategy"] == "swing_dip" and ctx["max_hold_until"] == "2026-11-17"  # 10 trading days after 3 Nov

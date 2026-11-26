@@ -53,6 +53,23 @@ PORTFOLIO_LINE_RE = re.compile(
 _LONG_TERM_CACHE: Dict[str, Any] = {"key": None, "value": None}
 
 
+def read_tail_lines(path: Path, max_lines: int, bytes_per_line: int = 260) -> List[str]:
+    """Last `max_lines` lines of a text file, reading only the end of it.
+
+    The bot's log is several megabytes and the dashboard refreshes every few seconds, so reading it
+    whole on every request wasted memory on a small container. A partial first line is dropped.
+    """
+    size = path.stat().st_size
+    start = max(0, size - max_lines * bytes_per_line)
+    with path.open("rb") as fh:
+        fh.seek(start)
+        data = fh.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    return lines[-max_lines:]
+
+
 def _thin(points: List[Any], max_points: int) -> List[Any]:
     if len(points) <= max_points:
         return points
@@ -67,6 +84,104 @@ _CHART_CACHE: Dict[str, Any] = {}
 _CHART_LOCK = threading.Lock()
 CHART_CACHE_SEC = 60
 CHART_MAX_BARS = 200
+
+
+_EXT_CACHE: Dict[str, Any] = {}
+EXT_CACHE_SEC = 60
+
+
+def _parse_extended_quote(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Pre-market / after-hours price from a Yahoo `info` dict, or None during regular hours.
+
+    The bot's candles cover regular hours only, so overnight gaps (earnings, news) are invisible in
+    the chart. This is shown beside it so a frozen "strong buy" cannot be mistaken for current.
+    """
+    state = str(info.get("marketState") or "").upper()
+    regular = info.get("regularMarketPrice")
+    if state.startswith("PRE"):
+        price, label = info.get("preMarketPrice"), "Pre-market"
+    elif state.startswith("POST") or state == "CLOSED":
+        price, label = info.get("postMarketPrice"), "After-hours"
+    else:
+        return None
+    try:
+        price, regular = float(price), float(regular)
+    except (TypeError, ValueError):
+        return None
+    if price <= 0 or regular <= 0:
+        return None
+    return {"label": label, "price": round(price, 4), "change_pct": round((price / regular - 1.0) * 100.0, 2)}
+
+
+def _fetch_yf_info(yf_symbol: str) -> Dict[str, Any]:
+    import yfinance as yf
+
+    return yf.Ticker(yf_symbol).info or {}
+
+
+def _fetch_yf_prepost(yf_symbol: str, interval: str) -> Any:
+    import yfinance as yf
+
+    return yf.Ticker(yf_symbol).history(period="5d", interval=interval, prepost=True)
+
+
+def _parse_extended_bars(hist: Any, after_ts: Any, max_bars: int = 24) -> List[Dict[str, Any]]:
+    """Bars that came after the last regular-hours bar (pre-market / after-hours), newest `max_bars`.
+
+    For drawing only: the bot's indicators and decisions never see these thin-volume bars.
+    """
+    if hist is None or len(hist) == 0:
+        return []
+    out: List[Dict[str, Any]] = []
+    for ts, row in hist.iterrows():
+        if after_ts is not None and ts <= after_ts:
+            continue
+        try:
+            o, h, l, c = (float(row[k]) for k in ("Open", "High", "Low", "Close"))
+        except (TypeError, ValueError, KeyError):
+            continue
+        if any(v != v or v <= 0 for v in (o, h, l, c)):
+            continue
+        out.append({"t": ts.isoformat(), "o": round(o, 4), "h": round(h, 4), "l": round(l, 4), "c": round(c, 4),
+                    "v": round(float(row.get("Volume") or 0.0), 0)})
+    return out[-max_bars:]
+
+
+def _extended_hours_bars(dh: Any, cfg: Config, symbol: str, after_ts: Any) -> List[Dict[str, Any]]:
+    """Cached extended-hours bars for a US symbol; empty on any failure."""
+    key = f"{symbol}|bars"
+    now = time.monotonic()
+    with _CHART_LOCK:
+        cached = _EXT_CACHE.get(key)
+    if cached and now - cached[0] < EXT_CACHE_SEC:
+        return cached[1]
+    try:
+        bars = _parse_extended_bars(
+            _fetch_yf_prepost(dh.resolve_ticker_pair(symbol)[1], cfg.timeframe.lower()), after_ts
+        )
+    except Exception:
+        bars = []
+    with _CHART_LOCK:
+        _EXT_CACHE[key] = (now, bars)
+    return bars
+
+
+def _extended_hours_quote(dh: Any, symbol: str) -> Optional[Dict[str, Any]]:
+    """Cached extended-hours quote for a US symbol (UK feeds carry none); None on any failure."""
+    if symbol.endswith("_UK_EQ"):
+        return None
+    now = time.monotonic()
+    with _CHART_LOCK:
+        cached = _EXT_CACHE.get(symbol)
+    if cached and now - cached[0] < EXT_CACHE_SEC:
+        return cached[1]
+    try:
+        quote = _parse_extended_quote(_fetch_yf_info(dh.resolve_ticker_pair(symbol)[1]))
+    except Exception:
+        quote = None
+    with _CHART_LOCK:
+        _EXT_CACHE[symbol] = (now, quote)
+    return quote
 
 
 class ChartSymbolNotAllowed(KeyError):
@@ -130,6 +245,9 @@ def build_mobile_chart(config: Optional[Config], symbol: str, bars: int = 130) -
     except Exception:
         pass
     pos = held.get(symbol) or {}
+    extended = _extended_hours_quote(dh, symbol)
+    # Only outside regular hours: during the session the bars after the last closed one are the forming candle.
+    ext_bars = _extended_hours_bars(dh, cfg, symbol, df["timestamp"].iloc[-1]) if extended and len(df) else []
 
     return {
         "symbol": symbol,
@@ -145,7 +263,13 @@ def build_mobile_chart(config: Optional[Config], symbol: str, bars: int = 130) -
         ],
         "rsi": _f(tail["rsi"].iloc[-1], 1) if "rsi" in tail and len(tail) else None,
         "screener": rec,
-        "position": {k: pos.get(k) for k in ("entry_price", "stop_loss", "take_profit")} if pos else None,
+        "position": (
+            {**{k: pos.get(k) for k in ("entry_price", "stop_loss", "take_profit")},
+             "strategy": (pos.get("entry_context") or {}).get("strategy") or "intraday"}
+            if pos else None
+        ),
+        "extended": extended,
+        "ext_bars": ext_bars,
     }
 
 
@@ -209,7 +333,7 @@ def build_mobile_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
     pos_keys = (
         "symbol", "side", "quantity", "entry_price", "current_price", "stop_loss", "initial_stop_loss",
         "take_profit", "trailing_active", "unrealized_pnl", "pnl_pct", "r_multiple", "notional", "opened_at",
-        "highest_price", "lowest_price",
+        "highest_price", "lowest_price", "strategy", "exit_after", "sleeve", "sleeve_label", "exit_note", "stop_note",
     )
     trade_keys = (
         "symbol", "net_pnl", "pnl_pct", "r_multiple", "reason", "closed_at", "held_minutes", "outcome_tag",
@@ -267,6 +391,7 @@ def build_mobile_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
             for r in recs
         ],
         "cooldowns": d.get("cooldowns") or [],
+        "rules": d.get("rules") or {},
         "screener_generated_at": (d.get("screener") or {}).get("generated_at"),
     }
 
@@ -297,6 +422,81 @@ def build_long_term_performance(logs_dir: Path) -> Dict[str, Any]:
     return value
 
 
+def _swing_label(strategy: str) -> str:
+    from bot import swing_sleeves as sw
+
+    return sw.LABELS.get(strategy, strategy)
+
+
+def sleeve_info(entry_context: Optional[Dict[str, Any]], cfg: Config) -> Dict[str, Any]:
+    """How a position's strategy exits, in words, for the position cards (empty label = an intraday trade)."""
+    from bot import swing_sleeves as sw
+
+    ctx = entry_context or {}
+    strategy = str(ctx.get("strategy") or "intraday")
+    if strategy == "gap_rebound":
+        label, note = "Gap rebound", f"Sells at the close {ctx.get('exit_after') or 'of its exit day'}"
+        stop_note = "fixed hard stop, no trailing"
+    elif strategy == sw.MOMENTUM:
+        label, note = sw.LABELS[strategy], f"Sells when it leaves the top {cfg.swing_slots} (re-picked weekly)"
+        stop_note = "wide safety stop only, no trailing"
+    elif strategy == sw.BREAKOUT:
+        label, note = sw.LABELS[strategy], f"Sells after a close at a {sw.BREAKOUT_LOW_DAYS}-day low"
+        stop_note = "wide safety stop only, no trailing"
+    elif strategy == sw.DIP:
+        until = ctx.get("max_hold_until")
+        label = sw.LABELS[strategy]
+        note = f"Sells after a close above its {sw.DIP_EXIT_SMA_DAYS}-day average" + (f", or on {until}" if until else "")
+        stop_note = "wide safety stop only, no trailing"
+    else:
+        return {"strategy": strategy, "sleeve": False, "sleeve_label": "", "exit_note": "", "stop_note": ""}
+    if ctx.get("exit_pending"):
+        note = "Selling at the next attempt"
+    return {"strategy": strategy, "sleeve": True, "sleeve_label": label, "exit_note": note, "stop_note": stop_note}
+
+
+def build_rules(cfg: Config, recommendations: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The live rules and limits, straight from the config, so the pages never quote hard-coded numbers."""
+    us = sum(1 for r in recommendations if not str(r.get("symbol", "")).endswith("_UK_EQ"))
+    sl, tp = float(cfg.stop_loss_atr_mult), float(cfg.take_profit_atr_mult)
+    return {
+        "stop_loss_atr_mult": sl,
+        "take_profit_atr_mult": tp,
+        "reward_risk": round(tp / sl, 2) if sl > 0 else None,
+        "risk_per_trade_pct": round(cfg.risk_per_trade_pct * 100.0, 2),
+        "max_position_exposure_pct": round(cfg.max_position_exposure_pct * 100.0, 1),
+        "max_open_positions": cfg.max_open_positions,
+        "max_us_positions": cfg.max_us_positions,
+        "max_uk_positions": cfg.max_uk_positions,
+        "uk_sleeve_enabled": bool(cfg.enable_uk_etp_sleeve),
+        "intraday_entries_enabled": bool(cfg.enable_intraday_entries),
+        "gap_rebound_enabled": bool(cfg.enable_gap_rebound),
+        "gap_rebound_max_positions": cfg.gap_rebound_max_positions,
+        "swing_sleeves": [
+            {"strategy": s, "label": _swing_label(s), "slots": cfg.swing_slots} for s in cfg.enabled_swing_sleeves
+        ],
+        "swing_position_pct": round(cfg.swing_position_pct * 100.0, 2),
+        "total_position_capacity": cfg.total_position_capacity,
+        "circuit_breaker_pct": round(cfg.max_daily_drawdown_pct * 100.0, 2),
+        "circuit_breaker_cooldown_hours": cfg.circuit_breaker_cooldown_hours,
+        "trailing_activate_r": cfg.trailing_stop_activate_r,
+        "trailing_start_r": cfg.trailing_stop_start_r,
+        "trailing_atr_mult": cfg.trailing_stop_atr_mult,
+        "min_score": cfg.min_recommendation_score,
+        "min_rvol_for_entry": cfg.min_rvol_for_entry,
+        "fx_fee_leg_pct": round(cfg.fx_fee_rate * 100.0, 3),
+        "cooldown_minutes": cfg.cooldown_minutes_after_loss,
+        "benchmark": cfg.market_benchmark_symbol,
+        "ai_enabled": bool(cfg.enable_ai_manager),
+        "ai_rotation": bool(cfg.enable_ai_manager and cfg.ai_slot_rotation_enabled),
+        "opening_bell_minutes": cfg.skip_opening_minutes,
+        "eod_flat_minutes": cfg.eod_flat_minutes_before_close,
+        "eod_hold_min_r": cfg.eod_hold_min_r,
+        "universe": {"us": us, "uk": len(recommendations) - us, "total": len(recommendations)},
+        "timeframe": cfg.timeframe,
+    }
+
+
 def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
     """Aggregate live telemetry from state files and log stream into a JSON payload."""
     cfg = config or Config.from_env()
@@ -314,8 +514,22 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
 
     positions_map: Dict[str, Any] = state_data.get("positions", {})
     realized_pnl = float(state_data.get("realized_pnl", 0.0))
+    realized_pnl_today = 0.0
+    try:
+        from zoneinfo import ZoneInfo
 
-    # 2. Load 25-stock screener recommendations
+        _et = ZoneInfo("America/New_York")
+        _today_et = datetime.now(_et).date()
+        for _t in state_data.get("closed_trades") or []:
+            _closed = datetime.fromisoformat(str(_t.get("closed_at")).replace("Z", "+00:00"))
+            if _closed.tzinfo is None:
+                _closed = _closed.replace(tzinfo=timezone.utc)
+            if _closed.astimezone(_et).date() == _today_et:
+                realized_pnl_today += float(_t.get("net_pnl") or 0.0)
+    except Exception:
+        pass
+
+    # 2. Load the screener recommendations
     rec_data: Dict[str, Any] = {}
     if rec_path.exists():
         try:
@@ -348,7 +562,7 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
 
     if log_path.exists():
         try:
-            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = read_tail_lines(log_path, 12000)
             scan_lines = lines[-12000:] if len(lines) > 12000 else lines
             all_records: List[Dict[str, Any]] = []
             for line in scan_lines:
@@ -646,6 +860,8 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
                 "gauge_pct": round(gauge_pct, 1),
                 "entry_marker_pct": round(entry_marker_pct, 1),
                 "order_id": str(pos.get("entry_order_id", "")),
+                **sleeve_info(pos.get("entry_context"), cfg),
+                "exit_after": str((pos.get("entry_context") or {}).get("exit_after") or ""),
                 "opened_at": opened_at_str,
                 "price_history": journey_points,
             }
@@ -933,7 +1149,7 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
     ]
     gate4_status = "WAITING FOR SCAN"
     gate4_badge = "AMBER"
-    gate4_detail = "Waiting for 50-stock screener telemetry..."
+    gate4_detail = "Waiting for the screener scan..."
     watch_radar: List[Dict[str, Any]] = []
 
     if unheld_recs:
@@ -948,7 +1164,7 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
         if t_sym in cooldown_set:
             gate4_status = f"{t_sym} IN COOLDOWN"
             gate4_badge = "AMBER"
-            gate4_detail = f"#1 {t_sym} scored {t_score:.1f}/100, but is in 2h post-loss cooldown."
+            gate4_detail = f"#1 {t_sym} scored {t_score:.1f}/100, but is in its {cfg.cooldown_minutes_after_loss}-minute post-loss cooldown."
         elif t_act and t_score >= effective_min_score:
             gate4_status = f"{t_sym} ACTIONABLE ({t_score:.1f})"
             gate4_badge = "GREEN"
@@ -974,7 +1190,7 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
             r_rsi = float(r.get("rsi", 50.0))
             r_thesis = str(r.get("thesis", ""))
             if r_sym in cooldown_set:
-                blocker = "In 2h post-loss cooldown"
+                blocker = f"In {cfg.cooldown_minutes_after_loss}-minute post-loss cooldown"
             elif "Overextended" in r_thesis:
                 blocker = f"Wait for pullback toward EMA20 (${float(r.get('ema_fast', 0.0)):.2f})"
             elif r_rvol < cfg.min_rvol_for_entry:
@@ -995,23 +1211,41 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
             )
 
     open_cnt = len(enriched_positions)
-    max_cnt = cfg.max_open_positions
-    us_cnt = sum(1 for p in enriched_positions if not str(p.get("symbol", "")).endswith("_UK_EQ"))
-    uk_cnt = sum(1 for p in enriched_positions if str(p.get("symbol", "")).endswith("_UK_EQ"))
+    max_cnt = cfg.total_position_capacity
+    # Intraday trades, gap-rebound trades and each swing sleeve have separate slot pools
+    intraday = [p for p in enriched_positions if not p.get("sleeve")]
+    gap_cnt = sum(1 for p in enriched_positions if p.get("strategy") == "gap_rebound")
+    intra_cnt = len(intraday)
+    us_cnt = sum(1 for p in intraday if not str(p.get("symbol", "")).endswith("_UK_EQ"))
+    uk_cnt = sum(1 for p in intraday if str(p.get("symbol", "")).endswith("_UK_EQ"))
     max_us = cfg.max_us_positions
     max_uk = cfg.max_uk_positions
-    slots_free = max(0, max_cnt - open_cnt)
+    slots_free = max(0, cfg.max_open_positions - intra_cnt)
+    ccy_sym = {"GBP": "£", "USD": "$", "EUR": "€"}.get(cfg.account_currency, "")
+    uk_part = f" • 🇬🇧 {uk_cnt}/{max_uk} UK ETP" if cfg.enable_uk_etp_sleeve else ""
+    gap_part = f" • {gap_cnt}/{cfg.gap_rebound_max_positions} gap-rebound" if cfg.enable_gap_rebound else ""
+    for sleeve in cfg.enabled_swing_sleeves:
+        held = sum(1 for p in enriched_positions if p.get("strategy") == sleeve)
+        gap_part += f" • {held}/{cfg.swing_slots} {_swing_label(sleeve).lower()}"
+    rotation_part = "AI rotation active (>=80 score)" if (cfg.enable_ai_manager and cfg.ai_slot_rotation_enabled) else "no slot rotation"
     gate2_status = (
-        f"US {us_cnt}/{max_us} • UK {uk_cnt}/{max_uk} ({slots_free} OPEN)"
+        f"Intraday {intra_cnt}/{cfg.max_open_positions} ({slots_free} OPEN)"
         if slots_free > 0
-        else f"{max_cnt}/{max_cnt} SLOTS FULL"
+        else f"{cfg.max_open_positions}/{cfg.max_open_positions} INTRADAY SLOTS FULL"
     )
     gate2_badge = "GREEN" if slots_free > 0 else "AMBER"
     gate2_detail = (
-        f"{open_cnt}/{max_cnt} active (🇺🇸 {us_cnt}/{max_us} US • 🇬🇧 {uk_cnt}/{max_uk} UK ETP) • ${latest_cash:.2f} free cash ready"
+        f"{intra_cnt}/{cfg.max_open_positions} intraday (🇺🇸 {us_cnt}/{max_us} US{uk_part}){gap_part} • {ccy_sym}{latest_cash:.2f} free cash ready"
         if slots_free > 0
-        else f"All {max_cnt}/{max_cnt} slots full (🇺🇸 {us_cnt}/{max_us} US • 🇬🇧 {uk_cnt}/{max_uk} UK) • AI rotation active (>=80 score)"
+        else f"All {cfg.max_open_positions} intraday slots full (🇺🇸 {us_cnt}/{max_us} US{uk_part}){gap_part} • {rotation_part}"
     )
+
+    if not cfg.enable_intraday_entries:
+        gate2_status, gate2_badge = "INTRADAY ENTRIES OFF", "AMBER"
+        gate2_detail = (
+            f"The intraday strategy is switched off and opens nothing new ({intra_cnt} still held)"
+            f"{gap_part} • {ccy_sym}{latest_cash:.2f} free cash"
+        )
 
     gate3_badge = "GREEN" if regime_state == "BULLISH" else ("AMBER" if regime_state == "CAUTIOUS" else "RED")
     gates = [
@@ -1084,11 +1318,12 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
         "timeframe": cfg.timeframe,
         "stop_loss_atr_mult": cfg.stop_loss_atr_mult,
         "take_profit_atr_mult": cfg.take_profit_atr_mult,
+        "rules": build_rules(cfg, recommendations),
         "activity": {
             "state": str(runtime_data.get("state") or "MONITORING"),
             "detail": str(
                 runtime_data.get("detail")
-                or f"Monitoring {open_cnt}/{max_cnt} positions every {cfg.poll_interval_sec}s; scanning 50 stocks every {cfg.timeframe} candle."
+                or f"Monitoring {open_cnt}/{max_cnt} positions every {cfg.poll_interval_sec}s; scanning {len(recommendations)} stocks every {cfg.timeframe} candle."
             ),
             "updated_at": str(runtime_data.get("updated_at") or ""),
             "seconds_to_next_scan": seconds_to_next_scan,
@@ -1132,8 +1367,9 @@ def build_dashboard_snapshot(config: Optional[Config] = None) -> Dict[str, Any]:
             "free_cash": round(latest_cash, 2),
             "invested_value": round(max(0.0, latest_equity - latest_cash), 2),
             "realized_pnl": round(realized_pnl, 2),
+            "realized_pnl_today": round(realized_pnl_today, 2),
             "open_positions_count": len(enriched_positions),
-            "max_open_positions": cfg.max_open_positions,
+            "max_open_positions": cfg.total_position_capacity,
             "drawdown_24h_pct": round(latest_dd_pct, 2),
             "max_drawdown_24h_pct": round(cfg.max_daily_drawdown_pct * 100.0, 2),
             "circuit_breaker_tripped": latest_dd_pct >= (cfg.max_daily_drawdown_pct * 100.0),
@@ -1238,7 +1474,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             rel_path = path[len("/static/") :].lstrip("/")
             file_path = (STATIC_DIR / rel_path).resolve()
-            if file_path.is_file() and str(file_path).startswith(str(STATIC_DIR.resolve())):
+            if file_path.is_file() and file_path.is_relative_to(STATIC_DIR.resolve()):
                 mime_type, _ = mimetypes.guess_type(str(file_path))
                 if not mime_type:
                     mime_type = "application/octet-stream"

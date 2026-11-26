@@ -30,14 +30,21 @@ from bot.data_handler import DataHandler
 from bot.equity_history import EquityHistory
 from bot.fx import FxConverter
 from bot.heartbeat import Heartbeat
+from bot.gap_rebound import BENCHMARK as GAP_BENCHMARK
+from bot.gap_rebound import STRATEGY as GAP_STRATEGY
+from bot.gap_rebound import find_candidates as find_gap_candidates
+from bot.gap_rebound import is_gap_position
+from bot import swing_sleeves
 from bot.market_calendar import (
     in_opening_window,
     in_pre_close_window,
     is_session_open,
     is_trading_day,
     market_close_minute,
+    next_trading_day,
+    us_session_date,
 )
-from bot.models import OrderBookSnapshot, Side, Signal, SignalAction, TradePlan
+from bot.models import OrderBookSnapshot, Position, Side, Signal, SignalAction, TradePlan
 from bot.order_executor import OrderExecutor
 from bot.risk_manager import RiskManager, has_open_slot, required_min_score
 from bot.screener import StockScreener
@@ -47,6 +54,11 @@ from bot.telegram_notifier import TelegramNotifier
 from bot.utils import RedactSecretsFilter, append_jsonl, atomic_write_json
 
 logger = logging.getLogger("trading212_bot")
+
+
+def is_sleeve_position(position: Any) -> bool:
+    """True for positions run by a multi-day sleeve (gap rebound or swing), which the intraday rules must not touch."""
+    return is_gap_position(position) or swing_sleeves.is_swing_position(position)
 
 
 def setup_logging(log_level: str, log_file: str) -> None:
@@ -120,6 +132,8 @@ class TradingBot:
 
         logs_dir = Path(config.state_file).parent
         self.scan_log_file = logs_dir / "scan_log.jsonl"
+        self.skipped_picks_file = logs_dir / "skipped_picks.jsonl"
+        self._skipped_seen: set = set()
         self.ai_entry_log_file = logs_dir / "ai_entry_decisions.jsonl"
         self.equity_history = EquityHistory(logs_dir / "equity_history.jsonl")
         self.heartbeat = Heartbeat(config.heartbeat_url)
@@ -135,6 +149,9 @@ class TradingBot:
         self._effective_min_score: float = config.min_recommendation_score
         self._last_daily_summary_date: Optional[str] = None
         self._price_warned_at: Dict[str, float] = {}
+        self._gap_checked_date: Optional[Any] = None  # US session date the gap-rebound scan last ran
+        self._swing_checked_date: Optional[Any] = None  # US session date the swing sleeves last decided
+        self._swing_exit_tried_at: Dict[str, float] = {}  # symbol -> monotonic time of the last sell attempt
         # Last time the price feed answered. The heartbeat uses it so that a bot that is running but
         # blind (e.g. Yahoo blocked) stops pinging and the monitoring service raises the alarm.
         self._last_data_ok: Optional[float] = None
@@ -393,15 +410,19 @@ class TradingBot:
     # -------------------------------------------------------------------------
     # Slot & threshold helpers
     # -------------------------------------------------------------------------
+    def _intraday_symbols(self) -> List[str]:
+        """Held symbols that use the intraday slots (gap-rebound and swing positions have their own pools)."""
+        return [s for s, p in self.order_executor.positions.items() if not is_sleeve_position(p)]
+
     def _count_us_positions(self) -> int:
-        return sum(1 for sym in self.order_executor.positions if not str(sym).endswith("_UK_EQ"))
+        return sum(1 for sym in self._intraday_symbols() if not str(sym).endswith("_UK_EQ"))
 
     def _count_uk_positions(self) -> int:
-        return sum(1 for sym in self.order_executor.positions if str(sym).endswith("_UK_EQ"))
+        return sum(1 for sym in self._intraday_symbols() if str(sym).endswith("_UK_EQ"))
 
     def _has_open_slot_for_symbol(self, symbol: str) -> bool:
-        """True if both total capacity and the symbol's regional sleeve (US / UK) have a free slot."""
-        return has_open_slot(self.config, symbol, list(self.order_executor.positions))
+        """True if both total capacity and the symbol's regional sleeve (US / UK) have a free intraday slot."""
+        return has_open_slot(self.config, symbol, self._intraday_symbols())
 
     def _required_min_score_for_symbol(
         self, symbol: str, regime_state: str, effective_min_score: float
@@ -459,6 +480,10 @@ class TradingBot:
         if self.config.eod_flat_enabled:
             await self._apply_end_of_day_flat(order_books)
         await self._manage_positions_intrabar(order_books)
+        await self._manage_gap_positions(order_books)
+        await self._enter_gap_rebounds(latest_prices)
+        await self._run_swing_sleeves(order_books, latest_prices)
+        await self._manage_swing_positions(order_books)
 
         recommendations = await self._scan_on_new_candle()
         if recommendations is None:
@@ -476,6 +501,17 @@ class TradingBot:
         if not self._entries_allowed_now(us_open, uk_open):
             return
 
+        if not self.config.enable_intraday_entries:
+            gap_note = " Gap-rebound trades still open as normal." if self.config.enable_gap_rebound else ""
+            msg = (
+                f"Scanned {len(recommendations)} stocks • Intraday entries are switched off "
+                f"(ENABLE_INTRADAY_ENTRIES=false): nothing new is bought on screener scores; "
+                f"open positions are still managed.{gap_note}"
+            )
+            self.ai_manager.record_scan_status(msg)
+            self._update_runtime_status("MONITORING", msg)
+            return
+
         regime_state, regime_summary, min_score = await asyncio.to_thread(self._evaluate_market_regime)
         self._market_regime = regime_state
         self._market_regime_summary = regime_summary
@@ -489,7 +525,7 @@ class TradingBot:
             held_syms = ", ".join(self.order_executor.positions.keys()) or "None"
             status_msg = (
                 f"Scanned {len(recommendations)} stocks ({regime_summary}) • "
-                f"Open Slots: {len(self.order_executor.positions)}/{self.config.max_open_positions} ({held_syms}) • "
+                f"Open Slots: {len(self._intraday_symbols())}/{self.config.max_open_positions} intraday ({held_syms}) • "
                 f"Top candidate {top_desc} below entry criteria (min score {min_score:.0f}); standing pat."
             )
             self.ai_manager.record_scan_status(status_msg)
@@ -504,9 +540,11 @@ class TradingBot:
         pre_approved = await self._maybe_rotate_slot(picks[0], recommendations, order_books, latest_prices)
 
         if not any(self._has_open_slot_for_symbol(p.symbol) for p in picks):
+            for p in picks:
+                self._log_skipped_pick(p, "no_slot")
             held_syms = ", ".join(self.order_executor.positions.keys())
             status_msg = (
-                f"Portfolio sleeve slots full ({len(self.order_executor.positions)}/{self.config.max_open_positions}: "
+                f"Portfolio sleeve slots full ({len(self._intraday_symbols())}/{self.config.max_open_positions}: "
                 f"US {self._count_us_positions()}/{self.config.max_us_positions}, "
                 f"UK {self._count_uk_positions()}/{self.config.max_uk_positions} — {held_syms}) • "
                 f"Market: {regime_state} • No slot rotation on this candle."
@@ -525,7 +563,7 @@ class TradingBot:
         held_str = ", ".join(self.order_executor.positions.keys()) if open_cnt > 0 else "100% Cash"
         self._update_runtime_status(
             "MONITORING",
-            f"Intra-bar SL/TP & trailing stop guard active ({open_cnt}/{self.config.max_open_positions} slots: {held_str}) • "
+            f"Intra-bar SL/TP & trailing stop guard active ({open_cnt}/{self.config.total_position_capacity} positions: {held_str}) • "
             f"Waiting for next {self.config.timeframe} candle close.",
         )
 
@@ -583,7 +621,7 @@ class TradingBot:
             self._ccy,
             available_cash,
             len(self.order_executor.positions),
-            self.config.max_open_positions,
+            self.config.total_position_capacity,
             dd_pct * 100.0,
         )
 
@@ -613,6 +651,8 @@ class TradingBot:
         UK 3x ETPs are never held overnight; US stocks are kept only if >= EOD_HOLD_MIN_R.
         """
         for sym, pos in list(self.order_executor.positions.items()):
+            if is_sleeve_position(pos):
+                continue  # held for days by design; its own sleeve decides the exit
             ob = order_books.get(sym)
             if ob is None or not self._is_in_pre_close_window(sym):
                 continue
@@ -632,6 +672,8 @@ class TradingBot:
     async def _manage_positions_intrabar(self, order_books: Dict[str, OrderBookSnapshot]) -> None:
         """Step 3b: every poll, ratchet trailing stops and check stop / target hits."""
         for sym, pos in list(self.order_executor.positions.items()):
+            if is_sleeve_position(pos):
+                continue  # no trailing stop or take-profit; its own sleeve applies its rules
             ob = order_books.get(sym)
             if ob is None:
                 continue
@@ -672,9 +714,267 @@ class TradingBot:
         open_cnt = len(self.order_executor.positions)
         held_str = ", ".join(self.order_executor.positions.keys()) if open_cnt > 0 else "100% Cash"
         return (
-            f"Intra-bar SL/TP & trailing stop guard active ({open_cnt}/{self.config.max_open_positions} slots: {held_str}) • "
+            f"Intra-bar SL/TP & trailing stop guard active ({open_cnt}/{self.config.total_position_capacity} positions: {held_str}) • "
             f"Waiting for next {self.config.timeframe} candle close."
         )
+
+    # -------------------------------------------------------------------------
+    # Gap-rebound sleeve (rules and evidence: bot/gap_rebound.py, research.py --gap-study)
+    # -------------------------------------------------------------------------
+    def _load_gap_daily(self, symbols: List[str]) -> Dict[str, Any]:
+        """A year of daily open/close per symbol plus the SPY benchmark (blocking; run in a thread)."""
+        from bot.research.gap_study import to_daily
+
+        out: Dict[str, Any] = {}
+        for sym in list(symbols) + [GAP_BENCHMARK]:
+            try:
+                out[sym] = to_daily(self.data_handler.download_ohlcv(sym, period="1y", interval="1d"))
+            except Exception as exc:
+                logger.warning("[%s] Gap scan: no daily history (%s)", sym, exc)
+        return out
+
+    async def _enter_gap_rebounds(self, latest_prices: Dict[str, float]) -> None:
+        """Once per US session, after the opening bell: buy stocks that gapped down hard yesterday."""
+        cfg = self.config
+        if not cfg.enable_gap_rebound or self.risk_manager.circuit_breaker_tripped:
+            return
+        if not self._is_us_market_open() or self._is_in_opening_bell_window():
+            return
+        today = us_session_date(self._now())
+        if self._gap_checked_date == today:
+            return
+        symbols = [s for s in self.screener.get_scan_universe() if not str(s).endswith("_UK_EQ")]
+        try:
+            daily = await asyncio.to_thread(self._load_gap_daily, symbols)
+        except Exception as exc:
+            logger.error("Gap rebound scan failed: %s", exc)
+            return
+        if GAP_BENCHMARK not in daily or len(daily) < max(3, len(symbols) // 2):
+            logger.warning("Gap rebound: too little price history to scan today; will retry next cycle.")
+            return
+        self._gap_checked_date = today  # a complete scan: do not repeat it until the next session
+        candidates = find_gap_candidates(daily, today, cfg.gap_rebound_threshold_pct, cfg.gap_rebound_hold_days)
+        if not candidates:
+            logger.info("Gap rebound: no stock gapped down %.0f%%+ on its own news yesterday.", cfg.gap_rebound_threshold_pct)
+            return
+        logger.info(
+            "Gap rebound candidates: %s",
+            ", ".join(f"{c.symbol} ({c.gap_pct:+.1f}% on {c.gap_date})" for c in candidates),
+        )
+        for cand in candidates:
+            held_gaps = sum(1 for p in self.order_executor.positions.values() if is_gap_position(p))
+            if held_gaps >= cfg.gap_rebound_max_positions:
+                break
+            if cand.symbol in self.order_executor.positions:
+                continue
+            await self._open_gap_position(cand, latest_prices)
+
+    async def _open_gap_position(self, cand: Any, latest_prices: Dict[str, float]) -> None:
+        cfg = self.config
+        await self._open_sleeve_position(
+            cand.symbol, "Gap rebound", cfg.gap_rebound_position_pct, cfg.gap_rebound_stop_pct,
+            reason=f"Gap rebound after {cand.gap_pct:+.1f}% gap on {cand.gap_date}",
+            thesis=f"Gapped down {cand.gap_pct:+.1f}% on {cand.gap_date}",
+            rating="GAP REBOUND",
+            context={
+                "strategy": GAP_STRATEGY,
+                "gap_date": str(cand.gap_date),
+                "gap_pct": cand.gap_pct,
+                "exit_after": cand.exit_date.isoformat(),
+                "hold_days": cfg.gap_rebound_hold_days,
+            },
+            latest_prices=latest_prices,
+        )
+
+    async def _open_sleeve_position(
+        self,
+        sym: str,
+        label: str,
+        position_pct: float,
+        stop_pct: float,
+        reason: str,
+        thesis: str,
+        rating: str,
+        context: Dict[str, Any],
+        latest_prices: Dict[str, float],
+    ) -> Optional[Position]:
+        """Buy `position_pct` of equity in `sym` for a sleeve, with a fixed stop `stop_pct` below the price.
+
+        Shared by the gap-rebound and swing sleeves: fresh quote, spread guard, exchange rate, cash limit, then
+        the order. `context` (it must carry "strategy") is stored on the position and in the trade journal.
+        """
+        cfg = self.config
+        try:
+            ob = await asyncio.to_thread(self.data_handler.fetch_order_book_snapshot, sym)
+        except Exception as exc:
+            logger.error("[%s] %s: could not fetch a quote: %s", sym, label, exc)
+            return None
+        age = ob.age_sec
+        if cfg.max_quote_age_sec > 0 and age is not None and age > cfg.max_quote_age_sec:
+            logger.warning("[%s] %s skipped: the price is %.0f minutes old.", sym, label, age / 60.0)
+            return None
+        if not self.risk_manager.check_spread_guard(ob)[0]:
+            return None
+        fx_rate = await asyncio.to_thread(self.fx.try_rate_for_symbol, sym)
+        if not fx_rate:
+            logger.error("[%s] %s skipped: no exchange rate available to size the trade.", sym, label)
+            return None
+        prices = dict(latest_prices)
+        prices[sym] = ob.mid_price
+        total_equity, available_cash = await asyncio.to_thread(self.order_executor.get_account_equity_and_cash, prices)
+        price = ob.ask
+        fee_buffer = max(0.002, cfg.fx_fee_rate * 2.5)
+        notional = min(total_equity * position_pct, available_cash * (1.0 - fee_buffer))
+        qty = round(notional / (price * fx_rate), cfg.fractional_decimals) if price > 0 else 0.0
+        if qty <= 0 or qty * price * fx_rate < 10.0:
+            logger.warning("[%s] %s skipped: position too small (%.2f %s).", sym, label, notional, cfg.account_currency)
+            return None
+        stop = price * (1.0 - stop_pct)
+        plan = TradePlan(
+            symbol=sym, side=Side.LONG, order_side="buy", quantity=qty, reference_price=price,
+            stop_loss=stop, take_profit=price * 1.5,
+            # The executor re-derives the stop from the fill as stop_loss_atr_mult x atr; this atr gives exactly the fixed stop.
+            atr=price * stop_pct / max(cfg.stop_loss_atr_mult, 0.01),
+            risk_amount=qty * (price - stop) * fx_rate, notional=qty * price * fx_rate,
+            spread_pct=ob.spread_pct, reason=reason, rating=rating, thesis=thesis, fx_rate=fx_rate,
+            spread_verified=ob.spread_verified,
+        )
+        logger.info(
+            "[%s] %s entry: %.4f shares @ ~%.4f (%.2f %s), stop %.4f | %s",
+            sym, label, qty, price, plan.notional, cfg.account_currency, stop, reason,
+        )
+        self._update_runtime_status("EXECUTING_ORDER", f"Submitting {sym} {label.lower()} BUY order to Trading 212...")
+        opened = await asyncio.to_thread(self.order_executor.execute_entry, plan, ob)
+        if opened is not None:
+            opened.entry_context = {**context, "thesis": plan.thesis, "spread_verified": plan.spread_verified}
+            self.order_executor.save_state()
+        return opened
+
+    # -------------------------------------------------------------------------
+    # Swing sleeves (rules and evidence: bot/swing_sleeves.py, research.py --swing-study)
+    # -------------------------------------------------------------------------
+    def _load_swing_daily(self, symbols: List[str]) -> Dict[str, Any]:
+        """Two years of daily open/close per symbol (blocking; run in a thread)."""
+        from bot.research.gap_study import to_daily
+
+        out: Dict[str, Any] = {}
+        for sym in symbols:
+            try:
+                out[sym] = to_daily(self.data_handler.download_ohlcv(sym, period="2y", interval="1d"))
+            except Exception as exc:
+                logger.warning("[%s] Swing scan: no daily history (%s)", sym, exc)
+        return out
+
+    async def _run_swing_sleeves(
+        self, order_books: Dict[str, OrderBookSnapshot], latest_prices: Dict[str, float]
+    ) -> None:
+        """Once per US session, after the opening bell: each enabled swing sleeve sells, then buys."""
+        cfg = self.config
+        sleeves = cfg.enabled_swing_sleeves
+        if not sleeves or self.risk_manager.circuit_breaker_tripped:
+            return
+        if not self._is_us_market_open() or self._is_in_opening_bell_window():
+            return
+        today = us_session_date(self._now())
+        if self._swing_checked_date == today:
+            return
+        symbols = [s for s in self.screener.get_scan_universe() if not str(s).endswith("_UK_EQ")]
+        try:
+            daily = await asyncio.to_thread(self._load_swing_daily, symbols)
+        except Exception as exc:
+            logger.error("Swing sleeves: daily history download failed: %s", exc)
+            return
+        if len(daily) < max(3, len(symbols) // 2):
+            logger.warning("Swing sleeves: too little price history to decide today; will retry next cycle.")
+            return
+        closes = swing_sleeves.closes_panel(daily, today)
+        if not len(closes) or next_trading_day(closes.index[-1].date()) != today:
+            logger.warning("Swing sleeves: yesterday's closing prices are not available yet; will retry next cycle.")
+            return
+        self._swing_checked_date = today  # a complete decision: do not repeat it until the next session
+
+        positions = self.order_executor.positions
+        for sleeve in sleeves:
+            label = swing_sleeves.LABELS[sleeve]
+            held = {s: dict(p.entry_context or {}) for s, p in positions.items() if swing_sleeves.strategy_of(p) == sleeve}
+            decision = swing_sleeves.decide(sleeve, closes, today, held, cfg.swing_slots)
+            logger.info(
+                "Swing %s: holding %d/%d, %d to sell, %d candidate(s) to buy.",
+                label, len(held), cfg.swing_slots, len(decision.sells), len(decision.buys),
+            )
+            for sym, reason in decision.sells:
+                pos = positions.get(sym)
+                if pos is not None:
+                    pos.entry_context["exit_pending"] = reason  # survives a failed order or a restart
+            if decision.sells:
+                self.order_executor.save_state()
+                await self._manage_swing_positions(order_books)
+            for buy in decision.buys:
+                if sum(1 for p in positions.values() if swing_sleeves.strategy_of(p) == sleeve) >= cfg.swing_slots:
+                    break
+                if buy.symbol in positions:
+                    logger.info("[%s] Swing %s skipped: already held by another strategy.", buy.symbol, label)
+                    continue
+                context = {"strategy": sleeve, "entry_date": today.isoformat(), "signal": buy.detail}
+                if buy.max_hold_until is not None:
+                    context["max_hold_until"] = buy.max_hold_until.isoformat()
+                await self._open_sleeve_position(
+                    buy.symbol, f"Swing {label.lower()}", cfg.swing_position_pct, cfg.swing_safety_stop_pct,
+                    reason=f"{label}: {buy.detail}", thesis=buy.detail, rating=label.upper(),
+                    context=context, latest_prices=latest_prices,
+                )
+
+    async def _manage_swing_positions(self, order_books: Dict[str, OrderBookSnapshot]) -> None:
+        """Every poll: sell swing positions whose sleeve has decided to exit, or that hit the safety stop."""
+        for sym, pos in list(self.order_executor.positions.items()):
+            if not swing_sleeves.is_swing_position(pos):
+                continue
+            ob = order_books.get(sym)
+            if ob is None or not self._is_market_open_for_symbol(sym):
+                continue
+            mark = self._mark_price(sym, pos, ob)
+            if pos.record_price_point(mark):
+                self.order_executor.save_state()
+            reason = pos.entry_context.get("exit_pending")
+            if not reason and mark <= pos.stop_loss:
+                reason = f"Swing safety stop hit at {mark:.4f} (stop={pos.stop_loss:.4f})"
+            if not reason:
+                continue
+            now = time.monotonic()
+            if now - self._swing_exit_tried_at.get(sym, -1e9) < 300.0:
+                continue  # a sell that failed is retried every 5 minutes, not every poll
+            self._swing_exit_tried_at[sym] = now
+            logger.info("[%s] %s", sym, reason)
+            await asyncio.to_thread(self.order_executor.execute_exit, pos, ob, str(reason))
+
+    async def _manage_gap_positions(self, order_books: Dict[str, OrderBookSnapshot]) -> None:
+        """Exit gap-rebound positions: a hard stop at any time, otherwise at the close of the planned exit day."""
+        today = us_session_date(self._now())
+        for sym, pos in list(self.order_executor.positions.items()):
+            if not is_gap_position(pos):
+                continue
+            ob = order_books.get(sym)
+            if ob is None or not self._is_market_open_for_symbol(sym):
+                continue
+            mark = self._mark_price(sym, pos, ob)
+            if pos.record_price_point(mark):
+                self.order_executor.save_state()
+            reason = None
+            if mark <= pos.stop_loss:
+                reason = f"Gap rebound hard stop hit at {mark:.4f} (stop={pos.stop_loss:.4f})"
+            else:
+                try:
+                    exit_after = datetime.fromisoformat(str(pos.entry_context.get("exit_after"))).date()
+                except ValueError:
+                    exit_after = None
+                if exit_after is not None:
+                    due_now = today == exit_after and self._is_in_pre_close_window(sym)
+                    overdue = today > exit_after and not self._is_in_opening_bell_window()  # e.g. the bot was down
+                    if due_now or overdue:
+                        reason = f"Gap rebound: {pos.entry_context.get('hold_days', '?')}-day hold complete"
+            if reason:
+                logger.info("[%s] %s", sym, reason)
+                await asyncio.to_thread(self.order_executor.execute_exit, pos, ob, reason)
 
     async def _scan_on_new_candle(self) -> Optional[List[Any]]:
         """Step 4: if a new candle has closed, scan the universe and log every candidate.
@@ -774,8 +1074,8 @@ class TradingBot:
         """Step 5: candle-close stop checks and bearish-crossover exits for held symbols."""
         for rec in recommendations:
             open_pos = self.order_executor.positions.get(rec.symbol)
-            if open_pos is None:
-                continue
+            if open_pos is None or is_sleeve_position(open_pos):
+                continue  # gap-rebound and swing positions ignore the intraday signal
             self._backfill_journey(open_pos, rec)
             if self.config.require_market_open_for_entries and not self._is_market_open_for_symbol(rec.symbol):
                 continue
@@ -886,12 +1186,15 @@ class TradingBot:
                 continue
             if self._is_in_opening_bell_for_symbol(r.symbol):
                 logger.info("[%s] Deferring pick during the opening-bell guard window.", r.symbol)
+                self._log_skipped_pick(r, "opening_bell")
                 continue
             if self.config.eod_flat_enabled and self._is_in_pre_close_window(r.symbol):
                 logger.info("[%s] Skipping pick during the pre-close window.", r.symbol)
+                self._log_skipped_pick(r, "pre_close")
                 continue
             if self.order_executor.is_in_cooldown(r.symbol):
                 logger.info("[%s] Skipping pick: post-loss cooldown.", r.symbol)
+                self._log_skipped_pick(r, "cooldown")
                 continue
             req_score = self._required_min_score_for_symbol(r.symbol, regime_state, min_score)
             if r.score < req_score:
@@ -899,6 +1202,7 @@ class TradingBot:
                     "[%s] Skipping pick (score %.1f < regime-adjusted threshold %.1f for %s market).",
                     r.symbol, r.score, req_score, regime_state,
                 )
+                self._log_skipped_pick(r, "regime_score", f"{r.score:.0f} < {req_score:.0f} ({regime_state})")
                 continue
             picks.append(r)
         return picks
@@ -922,6 +1226,7 @@ class TradingBot:
             sym: pos
             for sym, pos in self.order_executor.positions.items()
             if (str(sym).endswith("_UK_EQ") == is_uk_pick) and self._is_market_open_for_symbol(sym)
+            and not is_sleeve_position(pos)  # never rotate out of a gap-rebound or swing hold
         }
         if not (self.config.enable_ai_manager and top_pick.score >= 80.0 and eligible_held):
             return pre_approved
@@ -951,6 +1256,36 @@ class TradingBot:
         if exit_res is not None and exit_res.success:
             pre_approved[top_pick.symbol] = rot_dec
         return pre_approved
+
+    def _log_skipped_pick(self, rec: Any, reason: str, detail: str = "") -> None:
+        """Record an actionable pick the bot did not trade, and why.
+
+        `python analyze.py skipped` replays these to show what each kind of skip went on to do, so rules and
+        slot limits are judged on numbers instead of on one stock that happened to run.
+        """
+        key = (self._last_scan_bar_ts, rec.symbol, reason)
+        if key in self._skipped_seen:
+            return
+        if len(self._skipped_seen) > 5000:
+            self._skipped_seen.clear()
+        self._skipped_seen.add(key)
+        try:
+            append_jsonl(self.skipped_picks_file, {
+                "logged_at": datetime.now(timezone.utc).isoformat(),
+                "candle_ts": self._last_scan_bar_ts,
+                "symbol": rec.symbol,
+                "reason": reason,
+                "detail": detail,
+                "score": rec.score,
+                "rvol": rec.rvol,
+                "price": rec.close_price,
+                "stop_loss": rec.suggested_stop_loss,
+                "take_profit": rec.suggested_take_profit,
+                "regime": self._market_regime,
+                "intraday_open": len(self._intraday_symbols()),
+            })
+        except Exception as exc:
+            logger.debug("Could not write skipped-pick log: %s", exc)
 
     def _log_ai_entry_decision(self, pick: Any, plan: TradePlan, ai_dec: Any) -> None:
         """Record every AI entry decision (approve or veto) with the trade it would have been.
@@ -990,6 +1325,7 @@ class TradingBot:
         """Step 6: size, vet and open positions for picks that have a free slot."""
         for pick in picks:
             if not self._has_open_slot_for_symbol(pick.symbol):
+                self._log_skipped_pick(pick, "no_slot")
                 continue
 
             logger.info(
@@ -1004,6 +1340,16 @@ class TradingBot:
                 latest_prices[pick.symbol] = ob.mid_price
             except Exception as exc:
                 logger.error("[%s] Could not fetch quote for recommended pick: %s", pick.symbol, exc)
+                self._log_skipped_pick(pick, "quote_failed")
+                continue
+
+            quote_age = ob.age_sec
+            if self.config.max_quote_age_sec > 0 and quote_age is not None and quote_age > self.config.max_quote_age_sec:
+                logger.warning(
+                    "[%s] Skipping entry: the price is %.0f minutes old (limit %.0f s); the data feed is delayed.",
+                    pick.symbol, quote_age / 60.0, self.config.max_quote_age_sec,
+                )
+                self._log_skipped_pick(pick, "stale_quote", f"{quote_age / 60.0:.0f} min old")
                 continue
 
             fx_rate = await asyncio.to_thread(self.fx.try_rate_for_symbol, pick.symbol)
@@ -1019,10 +1365,11 @@ class TradingBot:
                 order_book=ob,
                 total_equity=total_equity,
                 available_quote=available_cash,
-                open_positions_count=len(self.order_executor.positions),
+                open_positions_count=len(self._intraday_symbols()),
                 fx_rate=fx_rate,
             )
             if plan is None:
+                self._log_skipped_pick(pick, "risk_check")
                 continue
             plan = replace(plan, score=pick.score, rating=pick.rating, rvol=pick.rvol, thesis=pick.thesis)
 
@@ -1054,6 +1401,7 @@ class TradingBot:
                         ai_dec.engine, ai_dec.reasoning,
                     )
                     if ai_dec.decision == "VETO":
+                        self._log_skipped_pick(pick, "ai_veto", f"confidence {ai_dec.confidence}%")
                         continue
                 size_mult = ai_dec.size_multiplier
 
@@ -1216,7 +1564,7 @@ class TradingBot:
                     f"━━━━━━━━━━━━━━━━━━━━\n"
                     f"💰 <b>Total Equity:</b> {self._ccy}{tot_eq:,.2f}\n"
                     f"💵 <b>Free Cash:</b> {self._ccy}{free_cash:,.2f}\n"
-                    f"📦 <b>Active Slots:</b> {open_cnt}/{self.config.max_open_positions} ({held_str})\n"
+                    f"📦 <b>Open positions:</b> {open_cnt}/{self.config.total_position_capacity} ({held_str})\n"
                     f"🇬🇧 <b>UK LSE Session:</b> {uk_str}\n"
                     f"🇺🇸 <b>US Session:</b> {us_str}\n"
                     f"📈 <b>Regime:</b> {self._market_regime} ({self.config.market_benchmark_symbol})\n"

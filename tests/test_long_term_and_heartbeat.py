@@ -165,7 +165,10 @@ def test_mobile_chart_serves_universe_symbols_only(tmp_path: Path, monkeypatch):
         return DataHandler(cfg).compute_indicators(df)
 
     monkeypatch.setattr(DataHandler, "fetch_closed_ohlcv", fake_fetch)
+    monkeypatch.setattr(dashboard, "_fetch_yf_info", lambda yf_symbol: {})  # no network in tests
+    monkeypatch.setattr(dashboard, "_fetch_yf_prepost", lambda yf_symbol, interval: None)
     dashboard._CHART_CACHE.clear()
+    dashboard._EXT_CACHE.clear()
 
     d = dashboard.build_mobile_chart(cfg, "NVDA_US_EQ", bars=30)
     assert len(d["bars"]) == 30 and d["price_currency"] == "$"
@@ -249,3 +252,45 @@ def test_phone_logo_table_matches_the_desktop_metadata():
     text = (Path(__file__).resolve().parent.parent / "web" / "static" / "js" / "mobile-meta.js").read_text(encoding="utf-8")
     phone = json.loads(text[text.index("= ") + 2: text.rindex(";")])
     assert phone == desktop, "Run `python tools/sync_mobile_meta.py` to regenerate web/static/js/mobile-meta.js"
+
+
+def test_first_heartbeat_is_sent_even_right_after_boot():
+    # time.monotonic() counts from boot: on a freshly started machine it is below the interval
+    with patch("bot.heartbeat.requests.post") as post, patch("bot.heartbeat.time.monotonic", return_value=5.0):
+        Heartbeat("https://hc-ping.com/abc", min_interval_sec=60).ok()
+        assert post.call_count == 1
+
+
+def test_extended_hours_quote_shows_overnight_gaps_only_outside_regular_hours():
+    import dashboard
+
+    pre = dashboard._parse_extended_quote(
+        {"marketState": "PRE", "regularMarketPrice": 23.52, "preMarketPrice": 17.23}
+    )
+    assert pre == {"label": "Pre-market", "price": 17.23, "change_pct": -26.74}
+    post = dashboard._parse_extended_quote(
+        {"marketState": "POST", "regularMarketPrice": 100.0, "postMarketPrice": 103.0}
+    )
+    assert post["label"] == "After-hours" and post["change_pct"] == 3.0
+    assert dashboard._parse_extended_quote({"marketState": "REGULAR", "regularMarketPrice": 5.0, "preMarketPrice": 4.0}) is None
+    assert dashboard._parse_extended_quote({"marketState": "PRE", "regularMarketPrice": 5.0}) is None  # no pre-market price yet
+    assert dashboard._parse_extended_quote({}) is None
+
+
+def test_extended_bars_are_only_those_after_the_last_regular_bar():
+    import dashboard
+    import pandas as pd
+
+    idx = pd.date_range("2026-11-05 20:30", periods=5, freq="15min", tz="UTC")
+    hist = pd.DataFrame(
+        {"Open": [23.4, 23.5, 23.0, 17.3, 17.2], "High": [23.6, 23.6, 23.1, 17.4, 17.3],
+         "Low": [23.3, 23.4, 22.9, 17.1, 17.1], "Close": [23.5, 23.5, 23.0, 17.2, 17.25],
+         "Volume": [900, 800, 50, 30, 20]},
+        index=idx,
+    )
+    out = dashboard._parse_extended_bars(hist, idx[1])  # last regular bar was the second one
+    assert [b["c"] for b in out] == [23.0, 17.2, 17.25]
+    assert dashboard._parse_extended_bars(hist, idx[1], max_bars=2)[0]["c"] == 17.2  # newest bars kept
+    assert dashboard._parse_extended_bars(None, idx[1]) == []
+    bad = hist.copy(); bad.iloc[2, bad.columns.get_loc("Close")] = float("nan")
+    assert len(dashboard._parse_extended_bars(bad, idx[1])) == 2  # a broken bar is skipped

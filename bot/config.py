@@ -99,6 +99,9 @@ class Config:
     t212_time_validity: str = "DAY"  # 'DAY' | 'GOOD_TILL_CANCEL'
     fractional_decimals: int = 4
     order_fill_timeout_sec: int = 15
+    # A market order still working after order_fill_timeout_sec gets this many extra seconds before the bot gives up
+    # waiting (it never re-sends: the position is picked up later if the order fills). 0 turns the grace off.
+    market_order_grace_sec: int = 45
     # Only manage broker positions in the bot's own trading list. Set true to also
     # take over any other holding found in the account (not recommended).
     adopt_unmanaged_positions: bool = False
@@ -112,6 +115,32 @@ class Config:
     # For open positions the bot prefers Trading 212's own price over Yahoo's. If the two
     # differ by more than this percentage, the broker price is treated as bad data.
     max_broker_price_divergence_pct: float = 3.0
+    # Do not open a position on a Yahoo quote whose last trade is older than this many
+    # seconds (UK quotes are delayed 15-20 minutes). 0 turns the check off.
+    max_quote_age_sec: float = 300.0
+
+    # The intraday momentum strategy's entries. Off = it opens nothing new; positions it already holds are
+    # still managed and closed by its rules, and the gap-rebound sleeve is unaffected. Switched off on the
+    # server after backtests showed no edge even with zero fees (HANDOVER.md).
+    enable_intraday_entries: bool = True
+
+    # Gap-rebound sleeve (bot/gap_rebound.py): buy the day after a stock gaps down hard on its own news, hold
+    # a few days. Off unless enabled; a forward test of the study in research.py --gap-study.
+    enable_gap_rebound: bool = False
+    gap_rebound_threshold_pct: float = 10.0  # minimum size of the overnight gap-down
+    gap_rebound_hold_days: int = 5  # exit at the close this many trading days after the gap day
+    gap_rebound_position_pct: float = 0.15  # of equity per position
+    gap_rebound_stop_pct: float = 0.10  # hard stop below the entry price
+    gap_rebound_max_positions: int = 2
+
+    # Swing sleeves (bot/swing_sleeves.py): three multi-day rules from research.py --swing-study, each a
+    # forward test on the demo account with its own slots. All off unless enabled.
+    enable_swing_momentum: bool = False  # hold the strongest stocks by 12-month return, re-picked weekly
+    enable_swing_breakout: bool = False  # buy 100-day highs, sell 20-day lows
+    enable_swing_dip: bool = False  # buy sharp dips in an uptrend, sell the bounce
+    swing_slots: int = 5  # positions per sleeve
+    swing_position_pct: float = 0.045  # of equity per position
+    swing_safety_stop_pct: float = 0.50  # wide stop below entry; a safety net the study did not have
 
     # 4. Stock Screener & Recommendation Engine
     enable_screener: bool = True
@@ -193,6 +222,23 @@ class Config:
     state_file: str = "logs/t212_state.json"
 
     @property
+    def total_position_capacity(self) -> int:
+        """Intraday slots plus the gap-rebound pool and each enabled swing sleeve (all have their own slots)."""
+        intraday = self.max_open_positions if self.enable_intraday_entries else 0
+        gap = self.gap_rebound_max_positions if self.enable_gap_rebound else 0
+        return intraday + gap + self.swing_slots * len(self.enabled_swing_sleeves)
+
+    @property
+    def enabled_swing_sleeves(self) -> List[str]:
+        """Strategy tags (see bot/swing_sleeves.py) of the swing sleeves that are switched on."""
+        flags = (
+            ("swing_momentum", self.enable_swing_momentum),
+            ("swing_breakout", self.enable_swing_breakout),
+            ("swing_dip", self.enable_swing_dip),
+        )
+        return [name for name, on in flags if on]
+
+    @property
     def resolved_t212_base_url(self) -> str:
         """Return the active Trading 212 REST API v0 endpoint URL."""
         if self.t212_base_url:
@@ -269,6 +315,7 @@ class Config:
             t212_time_validity=os.getenv("T212_TIME_VALIDITY", "DAY").strip().upper(),
             fractional_decimals=int(os.getenv("FRACTIONAL_DECIMALS", "4")),
             order_fill_timeout_sec=int(os.getenv("ORDER_FILL_TIMEOUT_SEC", "15")),
+            market_order_grace_sec=int(os.getenv("MARKET_ORDER_GRACE_SEC", "45")),
             adopt_unmanaged_positions=_parse_bool(os.getenv("ADOPT_UNMANAGED_POSITIONS"), False),
             require_verified_spread=_parse_bool(os.getenv("REQUIRE_VERIFIED_SPREAD"), False),
             broker_backup_stop_enabled=_parse_bool(os.getenv("BROKER_BACKUP_STOP_ENABLED"), False),
@@ -276,6 +323,20 @@ class Config:
             max_broker_price_divergence_pct=float(
                 os.getenv("MAX_BROKER_PRICE_DIVERGENCE_PCT", "3.0")
             ),
+            max_quote_age_sec=float(os.getenv("MAX_QUOTE_AGE_SEC", "300")),
+            enable_intraday_entries=_parse_bool(os.getenv("ENABLE_INTRADAY_ENTRIES"), True),
+            enable_gap_rebound=_parse_bool(os.getenv("ENABLE_GAP_REBOUND"), False),
+            gap_rebound_threshold_pct=float(os.getenv("GAP_REBOUND_THRESHOLD_PCT", "10")),
+            gap_rebound_hold_days=int(os.getenv("GAP_REBOUND_HOLD_DAYS", "5")),
+            gap_rebound_position_pct=float(os.getenv("GAP_REBOUND_POSITION_PCT", "0.15")),
+            gap_rebound_stop_pct=float(os.getenv("GAP_REBOUND_STOP_PCT", "0.10")),
+            gap_rebound_max_positions=int(os.getenv("GAP_REBOUND_MAX_POSITIONS", "2")),
+            enable_swing_momentum=_parse_bool(os.getenv("ENABLE_SWING_MOMENTUM"), False),
+            enable_swing_breakout=_parse_bool(os.getenv("ENABLE_SWING_BREAKOUT"), False),
+            enable_swing_dip=_parse_bool(os.getenv("ENABLE_SWING_DIP"), False),
+            swing_slots=int(os.getenv("SWING_SLOTS", "5")),
+            swing_position_pct=float(os.getenv("SWING_POSITION_PCT", "0.045")),
+            swing_safety_stop_pct=float(os.getenv("SWING_SAFETY_STOP_PCT", "0.50")),
             enable_screener=_parse_bool(os.getenv("ENABLE_SCREENER"), True),
             screener_universe=_parse_list(os.getenv("SCREENER_UNIVERSE"), []),
             enable_uk_etp_sleeve=_parse_bool(os.getenv("ENABLE_UK_ETP_SLEEVE"), True),
@@ -360,6 +421,12 @@ class Config:
             raise ValueError(
                 f"Invalid EXECUTION_MODE '{self.execution_mode}'. Must be 'demo', 'paper', or 'live'."
             )
+        if not (1 <= self.swing_slots <= 20):
+            raise ValueError(f"SWING_SLOTS ({self.swing_slots}) must be between 1 and 20.")
+        if not (0.0 < self.swing_position_pct <= 0.5):
+            raise ValueError(f"SWING_POSITION_PCT ({self.swing_position_pct}) must be in (0, 0.5].")
+        if not (0.0 < self.swing_safety_stop_pct < 0.95):
+            raise ValueError(f"SWING_SAFETY_STOP_PCT ({self.swing_safety_stop_pct}) must be in (0, 0.95).")
 
         if self.execution_mode == "live":
             if not self.live_trading_confirmed:

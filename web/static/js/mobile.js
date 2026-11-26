@@ -1,5 +1,5 @@
 // iPhone page for the trading bot (/m). Read-only: polls /api/mobile and renders five tabs.
-// Tab behaviour mirrors the Earlswood Road home dashboard (bottom tab bar, last tab remembered, #tab links).
+// Tab behaviour mirrors the home dashboard (bottom tab bar, last tab remembered, #tab links).
 // The charts are phone versions of the desktop dashboard's graphics: equity trajectory, trade journey,
 // risk gauge, health rings, allocation donut, R-multiple histogram, sparklines, score dials and heatmap.
 'use strict';
@@ -264,7 +264,7 @@ function renderHome(s) {
 
   const alerts = [];
   if (health.level === 'critical') alerts.push(alertRow('critical', health.label === 'Offline' ? "Can't reach the bot" : 'The bot has stopped updating', health.detail));
-  if (p.circuit_breaker_tripped) alerts.push(alertRow('serious', 'Circuit breaker tripped', 'New trades are paused for 24 hours after a 5% drop.'));
+  if (p.circuit_breaker_tripped) alerts.push(alertRow('serious', 'Circuit breaker tripped', `New trades are paused for ${(s.rules || {}).circuit_breaker_cooldown_hours ?? 24} hours after a ${(s.rules || {}).circuit_breaker_pct ?? 5}% drop.`));
   if (dd != null && dd >= 10) alerts.push(alertRow('warning', `Equity ${dd.toFixed(1)}% below its peak`, 'Worth reviewing the Results tab.'));
   (s.cooldowns || []).forEach((c) => alerts.push(alertRow('warning', `${cleanSym(c.symbol)} on cooldown`, 'Paused after a losing trade.')));
   $('#home-attn').innerHTML = alerts.length ? `<h2>Attention</h2>${alerts.join('')}`
@@ -321,24 +321,28 @@ function renderEquityToday(s) {
 
 // ------------------------------------------------------------ positions
 function gauge(p) {
-  const stop = num(p.stop_loss), tp = num(p.take_profit), entry = num(p.entry_price), cur = num(p.current_price);
+  const gap = !!p.sleeve; // a gap-rebound or swing position: a fixed stop and a rule-based exit, no profit target
+  const stop = num(p.stop_loss), entry = num(p.entry_price), cur = num(p.current_price);
+  const tp = gap ? (entry !== null && stop !== null ? entry + (entry - stop) : null) : num(p.take_profit); // for these tp only scales the gauge
   if ([stop, tp, entry, cur].some((v) => v === null) || tp <= stop) return '';
   const lo = Math.min(stop, cur, entry), hi = Math.max(tp, cur);
   const span = hi - lo || 1;
   const at = (v) => Math.max(1, Math.min(99, ((v - lo + span * 0.02) / (span * 1.04)) * 100));
   const locked = stop >= entry ? ((stop / entry - 1) * 100) : null;
   const toTarget = cur < tp ? ((tp / cur - 1) * 100) : null;
-  const status = stop >= entry
+  const status = gap
+    ? `<div class="gstatus warn">${esc(p.sleeve_label || '')}: stop ${esc(pct((stop / cur - 1) * 100, 1))} below, no trailing</div>`
+    : stop >= entry
     ? `<div class="gstatus good">Risk eliminated · stop trailed above entry${p.trailing_active ? ' · trailing engaged' : ''}</div>`
     : `<div class="gstatus warn">At risk: ${esc(pct((stop / cur - 1) * 100, 1))} to stop</div>`;
   const ccy = priceCcy(p.symbol);
   return `<div class="gauge">
       <div class="gtrack"></div>
-      <div class="gmark" style="left:${at(stop)}%"></div><div class="gmark" style="left:${at(entry)}%;opacity:.5"></div><div class="gmark" style="left:${at(tp)}%"></div>
+      <div class="gmark" style="left:${at(stop)}%"></div><div class="gmark" style="left:${at(entry)}%;opacity:.5"></div>${gap ? '' : `<div class="gmark" style="left:${at(tp)}%"></div>`}
       <div class="gnow" style="left:${at(cur)}%"></div>
       <div class="gbubble" style="left:${Math.max(16, Math.min(84, at(cur)))}%">${esc(ccy)}${cur.toFixed(2)}</div>
       <div class="gcap l"><b>Stop ${esc(ccy)}${stop.toFixed(2)}</b>${locked != null ? `🔒 ${esc(pct(locked, 1))} locked` : 'initial stop'}</div>
-      <div class="gcap r"><b>Target ${esc(ccy)}${tp.toFixed(2)}</b>${toTarget != null ? `${esc(pct(toTarget, 1))} to go` : 'target passed'}</div>
+      <div class="gcap r">${gap ? `<b>${esc(p.exit_note || '')}</b>no price target` : `<b>Target ${esc(ccy)}${tp.toFixed(2)}</b>${toTarget != null ? `${esc(pct(toTarget, 1))} to go` : 'target passed'}`}</div>
     </div>${status}`;
 }
 
@@ -576,6 +580,14 @@ function renderScreener(s) {
   const listEl = $('#scr-list');
   document.querySelectorAll('#scr-view button').forEach((b) => b.classList.toggle('on', b.dataset.view === state.scrView));
   $('#version').textContent = `v${s.version || ''} · read-only`;
+  // The UK market only counts while UK stocks are in the list (the UK sleeve is switched off).
+  const ukInList = all.some((r) => String(r.symbol).endsWith('_UK_EQ'));
+  const closed = !((s.market_session || {}).is_open || (ukInList && (s.uk_market_session || {}).is_open));
+  const stale = $('#scr-stale');
+  stale.hidden = !closed;
+  if (closed) {
+    stale.textContent = `Markets are closed. These ratings are from the last scan${s.screener_generated_at ? ` (${ago(s.screener_generated_at)})` : ''} and do not include pre-market or after-hours moves. Open a stock to see its extended-hours price.`;
+  }
   if (listEl.dataset.key === key) return; // nothing new since the last scan: keep the DOM (and loaded logos)
   listEl.dataset.key = key;
 
@@ -620,7 +632,7 @@ function fmtVol(v) {
 }
 const barTime = (iso) => new Date(iso).toLocaleString('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 
-function candleSvg(bars, lines) {
+function candleSvg(bars, lines, extLabel = 'Extended hours') {
   const W = 360, padR = 46, topPad = 8, priceH = 170, gap = 10, volH = 40, axisH = 14;
   const H = topPad + priceH + gap + volH + axisH;
   const n = bars.length;
@@ -658,20 +670,32 @@ function candleSvg(bars, lines) {
     const yy = y(ln.v).toFixed(1);
     parts.push(`<line x1="0" x2="${W - padR}" y1="${yy}" y2="${yy}" stroke="${ln.color}" stroke-width="1.2" stroke-dasharray="5,4"/>`);
   });
+  // Extended-hours bars (b.x) are drawn faded after a divider: they are thin and noisy and not what the bot trades.
+  const fi = bars.findIndex((b) => b.x);
+  if (fi > 0) {
+    const dx = (fi * step).toFixed(1);
+    parts.push(`<line x1="${dx}" x2="${dx}" y1="0" y2="${topPad + priceH + gap + volH}" stroke="${css('--text-2')}" stroke-width="1" stroke-dasharray="3,3"/>`);
+    parts.push(`<text x="${(fi * step + 3).toFixed(1)}" y="${topPad + 9}" style="fill:${css('--text-2')};font-weight:600">${esc(extLabel)}</text>`);
+  }
   bars.forEach((b, i) => {
     const h = ((b.v || 0) / vMax) * volH;
-    parts.push(`<rect x="${(x(i) - bodyW / 2).toFixed(1)}" y="${(topPad + priceH + gap + volH - h).toFixed(1)}" width="${bodyW.toFixed(1)}" height="${h.toFixed(1)}" fill="${b.c >= b.o ? up : down}" opacity="0.35"/>`);
+    parts.push(`<rect x="${(x(i) - bodyW / 2).toFixed(1)}" y="${(topPad + priceH + gap + volH - h).toFixed(1)}" width="${bodyW.toFixed(1)}" height="${h.toFixed(1)}" fill="${b.c >= b.o ? up : down}" opacity="${b.x ? 0.2 : 0.35}"/>`);
   });
   bars.forEach((b, i) => {
     const col = b.c >= b.o ? up : down;
     const top = y(Math.max(b.o, b.c)), bot = y(Math.min(b.o, b.c));
-    parts.push(`<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${y(b.h).toFixed(1)}" y2="${y(b.l).toFixed(1)}" stroke="${col}" stroke-width="1"/>`);
-    parts.push(`<rect x="${(x(i) - bodyW / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${Math.max(1, bot - top).toFixed(1)}" fill="${col}" rx="0.6"/>`);
+    const op = b.x ? 0.5 : 1;
+    parts.push(`<line x1="${x(i).toFixed(1)}" x2="${x(i).toFixed(1)}" y1="${y(b.h).toFixed(1)}" y2="${y(b.l).toFixed(1)}" stroke="${col}" stroke-width="1" opacity="${op}"/>`);
+    parts.push(`<rect x="${(x(i) - bodyW / 2).toFixed(1)}" y="${top.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${Math.max(1, bot - top).toFixed(1)}" fill="${col}" rx="0.6" opacity="${op}"/>`);
   });
   const poly = (key) => bars.map((b, i) => (b[key] ? `${x(i).toFixed(1)},${y(b[key]).toFixed(1)}` : null)).filter(Boolean).join(' ');
   parts.push(`<polyline points="${poly('e1')}" fill="none" stroke="${css('--s1')}" stroke-width="1.6"/>`);
   parts.push(`<polyline points="${poly('e2')}" fill="none" stroke="${css('--s4')}" stroke-width="1.6"/>`);
   const last = bars[n - 1];
+  if (last.x) {
+    const py = y(last.c).toFixed(1);
+    parts.push(`<line x1="0" x2="${W - padR}" y1="${py}" y2="${py}" stroke="${last.c >= bars[0].o ? up : down}" stroke-width="1" stroke-dasharray="2,3" opacity="0.8"/>`);
+  }
   const ly = Math.min(topPad + priceH - 8, Math.max(topPad + 8, y(last.c)));
   parts.push(`<rect x="${W - padR + 1}" y="${(ly - 8).toFixed(1)}" width="${padR - 2}" height="16" rx="4" fill="${last.c >= bars[0].o ? up : down}"/>`);
   parts.push(`<text x="${W - padR + 4}" y="${(ly + 3.5).toFixed(1)}" style="fill:#fff;font-weight:600">${esc(fmtPx(last.c))}</text>`);
@@ -683,7 +707,7 @@ function setReadout(bars, i) {
   const b = bars[i];
   if (!b) return;
   const chg = ((b.c - b.o) / b.o) * 100;
-  $('#sheet-readout').innerHTML = `${esc(barTime(b.t))} · O <b>${esc(fmtPx(b.o))}</b> H <b>${esc(fmtPx(b.h))}</b> L <b>${esc(fmtPx(b.l))}</b> C <b class="${tone(chg)}">${esc(fmtPx(b.c))}</b> · Vol ${esc(fmtVol(b.v))}`;
+  $('#sheet-readout').innerHTML = `${b.x ? 'Extended hours · ' : ''}${esc(barTime(b.t))} · O <b>${esc(fmtPx(b.o))}</b> H <b>${esc(fmtPx(b.h))}</b> L <b>${esc(fmtPx(b.l))}</b> C <b class="${tone(chg)}">${esc(fmtPx(b.c))}</b> · Vol ${esc(fmtVol(b.v))}`;
 }
 
 function drawChart() {
@@ -695,31 +719,33 @@ function drawChart() {
   if (pos) {
     lines.push({ v: num(pos.entry_price), color: css('--muted'), label: 'Entry' });
     lines.push({ v: num(pos.stop_loss), color: css('--critical'), label: 'Stop' });
-    lines.push({ v: num(pos.take_profit), color: css('--good'), label: 'Target' });
+    if (!pos.strategy || pos.strategy === 'intraday') lines.push({ v: num(pos.take_profit), color: css('--good'), label: 'Target' });
   } else {
     lines.push({ v: num(rec.suggested_stop_loss), color: css('--critical'), label: 'Suggested stop' });
     lines.push({ v: num(rec.suggested_take_profit), color: css('--good'), label: 'Suggested target' });
   }
-  const c = candleSvg(bars, lines);
+  const view = bars.concat((d.ext_bars || []).map((b) => ({ ...b, x: true })));
+  const c = candleSvg(view, lines);
   const el = $('#sheet-chart');
   el.innerHTML = c.svg;
 
   const first = bars[0], last = bars[bars.length - 1];
   const chg = ((last.c - first.o) / first.o) * 100;
   const ccy = d.price_currency || '$';
-  $('#sheet-sub').innerHTML = `<b>${esc(ccy)}${esc(fmtPx(last.c))}</b> <span class="${tone(chg)}">${esc(pct(chg, 2))}</span> over ${chart.bars === 30 ? 'the last day' : chart.bars === 80 ? '3 days' : 'the week'}`;
+  $('#sheet-sub').innerHTML = `<b>${esc(ccy)}${esc(fmtPx(last.c))}</b> <span class="${tone(chg)}">${esc(pct(chg, 2))}</span> over ${chart.bars === 30 ? 'the last day' : chart.bars === 80 ? '3 days' : 'the week'}`
+    + (d.extended ? `<br><b class="${tone(d.extended.change_pct)}">${esc(d.extended.label)} ${esc(ccy)}${esc(fmtPx(d.extended.price))} (${esc(pct(d.extended.change_pct, 1))})</b> <span class="muted">not shown on the chart</span>` : '');
   $('#sheet-legend').innerHTML = `<span><i style="background:${css('--s1')}"></i>EMA 20</span><span><i style="background:${css('--s4')}"></i>EMA 50</span>` +
     lines.filter((l) => l.v != null).map((l) => `<span style="color:${l.color}"><i class="dash"></i><span style="color:var(--text-2)">${esc(l.label)} ${esc(ccy)}${esc(fmtPx(l.v))}</span></span>`).join('');
-  setReadout(bars, bars.length - 1);
+  setReadout(view, view.length - 1);
 
   const svg = el.querySelector('svg');
   const hair = svg.querySelector('#xhair');
   const pick = (ev) => {
     const rect = svg.getBoundingClientRect();
     const px = ((ev.clientX - rect.left) / rect.width) * c.W;
-    const i = Math.max(0, Math.min(bars.length - 1, Math.floor(px / c.step)));
+    const i = Math.max(0, Math.min(view.length - 1, Math.floor(px / c.step)));
     hair.setAttribute('x1', c.x(i)); hair.setAttribute('x2', c.x(i)); hair.setAttribute('opacity', '0.5');
-    setReadout(bars, i);
+    setReadout(view, i);
   };
   svg.addEventListener('pointerdown', pick);
   svg.addEventListener('pointermove', (ev) => { if (ev.pointerType === 'mouse' || ev.buttons || ev.pressure > 0) pick(ev); });
