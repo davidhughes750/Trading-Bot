@@ -868,9 +868,18 @@ class TradingBot:
     async def _run_swing_sleeves(
         self, order_books: Dict[str, OrderBookSnapshot], latest_prices: Dict[str, float]
     ) -> None:
-        """Once per US session, after the opening bell: each enabled swing sleeve sells, then buys."""
+        """Once per US session, after the opening bell: each enabled swing sleeve sells, then buys.
+
+        A sleeve that has been switched off but still holds positions keeps selling by its rules (it buys nothing),
+        so switching a sleeve off never strands its positions behind the 50% safety stop.
+        """
         cfg = self.config
-        sleeves = cfg.enabled_swing_sleeves
+        enabled = list(cfg.enabled_swing_sleeves)
+        winding_down = sorted(
+            {swing_sleeves.strategy_of(p) for p in self.order_executor.positions.values()}
+            & set(swing_sleeves.STRATEGIES) - set(enabled)
+        )
+        sleeves = enabled + winding_down
         if not sleeves or self.risk_manager.circuit_breaker_tripped:
             return
         if not self._is_us_market_open() or self._is_in_opening_bell_window():
@@ -898,9 +907,11 @@ class TradingBot:
             label = swing_sleeves.LABELS[sleeve]
             held = {s: dict(p.entry_context or {}) for s, p in positions.items() if swing_sleeves.strategy_of(p) == sleeve}
             decision = swing_sleeves.decide(sleeve, closes, today, held, cfg.swing_slots)
+            buys = decision.buys if sleeve in enabled else []  # switched off: sell by the rules, buy nothing
             logger.info(
-                "Swing %s: holding %d/%d, %d to sell, %d candidate(s) to buy.",
-                label, len(held), cfg.swing_slots, len(decision.sells), len(decision.buys),
+                "Swing %s%s: holding %d/%d, %d to sell, %d candidate(s) to buy.",
+                label, "" if sleeve in enabled else " (switched off, selling only)",
+                len(held), cfg.swing_slots, len(decision.sells), len(buys),
             )
             for sym, reason in decision.sells:
                 pos = positions.get(sym)
@@ -909,7 +920,7 @@ class TradingBot:
             if decision.sells:
                 self.order_executor.save_state()
                 await self._manage_swing_positions(order_books)
-            for buy in decision.buys:
+            for buy in buys:
                 if sum(1 for p in positions.values() if swing_sleeves.strategy_of(p) == sleeve) >= cfg.swing_slots:
                     break
                 if buy.symbol in positions:

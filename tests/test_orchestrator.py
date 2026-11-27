@@ -835,6 +835,21 @@ def test_swing_breakout_sells_after_a_close_at_a_20_day_low(make_harness):
     assert last["entry_context"]["strategy"] == "swing_breakout"  # results can be split by sleeve
 
 
+def test_switching_a_sleeve_off_keeps_selling_its_positions_but_buys_nothing(make_harness):
+    s = SwingHarness(make_harness)
+    s.h.cycle()
+    assert list(s.h.positions) == ["NVDA_US_EQ"]
+    object.__setattr__(s.h.cfg, "enable_swing_breakout", False)  # ENABLE_SWING_BREAKOUT=false and a restart
+    crashed = _rising(last_day="2026-11-03")
+    crashed.iloc[-1] = 120.0  # Tuesday's close: the lowest in 20 sessions, the sleeve's sell rule
+    s.next_day({"NVDA_US_EQ": crashed, "AAPL_US_EQ": _rising(end=200.0, last_day="2026-11-03")})  # AAPL: a new high
+    s.h.quotes["NVDA_US_EQ"] = (119.95, 120.00)
+    s.h.quotes["AAPL_US_EQ"] = (199.95, 200.00)
+    s.h.cycle()
+    assert "NVDA_US_EQ" not in s.h.positions and "20-day low" in s.h.journal()[-1]["reason"]  # sold by its rule
+    assert s.h.positions == {}  # and the switched-off sleeve bought nothing (AAPL would have qualified)
+
+
 def test_swing_sell_that_fails_is_remembered_and_retried(make_harness):
     s = SwingHarness(make_harness)
     s.h.cycle()
